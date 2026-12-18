@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Memory Anchor Logo">
+  <defs>
+    <linearGradient id="bgGrad" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="88" y1="56" x2="176" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CFFAFE"/>
+    </linearGradient>
+  </defs>
+  <!-- 预留约 10% 外边距，深浅色主题下均保持高对比度 -->
+  <rect x="24" y="24" width="208" height="208" rx="48" fill="url(#bgGrad)"/>
+  <!-- 锚环（同时象征记忆节点） -->
+  <circle cx="128" cy="76" r="18" fill="none" stroke="url(#accentGrad)" stroke-width="12"/>
+  <circle cx="128" cy="76" r="5" fill="#67E8F9"/>
+  <!-- 锚干与横杆 -->
+  <line x1="128" y1="94" x2="128" y2="188" stroke="url(#accentGrad)" stroke-width="13" stroke-linecap="round"/>
+  <line x1="94" y1="118" x2="162" y2="118" stroke="url(#accentGrad)" stroke-width="12" stroke-linecap="round"/>
+  <!-- 锚爪弧线 -->
+  <path d="M 74 148 C 74 178 100 194 128 194 C 156 194 182 178 182 148" fill="none" stroke="url(#accentGrad)" stroke-width="13" stroke-linecap="round"/>
+  <!-- 左右锚尖箭头 -->
+  <path d="M 64 156 L 74 140 L 86 154" fill="none" stroke="url(#accentGrad)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 170 154 L 182 140 L 192 156" fill="none" stroke="url(#accentGrad)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

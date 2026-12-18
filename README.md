@@ -1,0 +1,104 @@
+# Memory Anchor
+
+仿 OpenAI Codex 双轨制架构的 **Antigravity 本地 Markdown 长期记忆插件**，全平台（Windows / macOS / Linux）零第三方依赖，所有记忆纯文本可见、可编辑、自动脱敏。
+
+## 它能做什么
+
+- **开机自动带小抄（`SessionStart` 钩子）**：每次开启新对话，自动把精简版摘要（`memory_summary.md`）注入上下文，并附上当前工作区的专属记忆指针。
+- **下班毫秒级排队（`Stop` 钩子）**：每轮对话结束仅花极短时间登记会话元数据到待整理队列，绝不拖慢聊天，同时自动跳过整理任务本身防止死循环。
+- **后台两步脱敏整理（定时自动化 + 技能手册）**：
+  - **Phase 1**：只扫闲置超过 15 分钟的新对话，自动用正则涂黑密码、API Key、Token 与私钥为 `[REDACTED_SECRET]`，再做二次把关提取有长期价值的经验；
+  - **Phase 2**：与旧记忆对账——重复的合并、冲突的以新纠旧、跨项目与单项目严格隔离，并刷新精简摘要。
+
+---
+
+## 环境前提
+
+- 已安装 **Antigravity**（App / CLI / IDE）
+- 已安装 **Node.js 18+**（`node -v` 可用，零额外 npm 依赖）
+
+---
+
+## 方式一：让新电脑上的 Antigravity 一句话自动安装部署（推荐）
+
+在任意一台新电脑上打开 Antigravity，直接发送：
+
+> 请帮我自动安装并部署这个长期记忆插件仓库：https://github.com/wangbo-96/memory-anchor
+
+### 给 Antigravity Agent 的自动部署标准步骤
+
+如果你是正在帮用户部署本仓库的 Antigravity Agent，请按以下顺序执行：
+
+1. 将仓库克隆到本地临时目录（或使用 `agy plugin install https://github.com/wangbo-96/memory-anchor` 安装插件）。
+2. 在仓库根目录执行跨平台一键部署脚本：
+   ```bash
+   node scripts/deploy.mjs
+   ```
+   - 该脚本会自动把插件安装到全局目录 `~/.gemini/config/plugins/memory-anchor/`；
+   - 自动初始化 `~/.gemini/memories/`（绝不覆盖已有记忆文件）；
+   - 自动检测当前电脑的真实用户路径与本地 IANA 时区，生成专属定时整理配置 `~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json`（默认每小时整点检查一次，可通过 `--cron` 和 `--tz` 自定义）；
+   - 在临时目录执行端到端自检，验证钩子和脱敏流程正常运行。
+   - 如已通过 `agy plugin install` 装好插件，也可直接运行：
+     `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only`
+3. 严禁直接修改 `~/.gemini/config/config.json` 或替用户私自启用定时任务。
+4. 验证插件与定时任务已被 Antigravity 发现后，在回复中给出：
+   - 插件管理入口链接：`[memory-anchor](customization://memory-anchor)`
+   - 定时任务启用卡片（独立成行，提醒用户默认处于停用状态，点击 **Enable** 后即生效）：
+     `<automation-card sidecar-id="memory-anchor-consolidator"></automation-card>`
+
+---
+
+## 方式二：终端手动两行部署
+
+### macOS / Linux
+
+```bash
+agy plugin install https://github.com/wangbo-96/memory-anchor
+node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only
+```
+
+### Windows（PowerShell）
+
+```powershell
+agy plugin install https://github.com/wangbo-96/memory-anchor
+node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-automation-only
+```
+
+部署完成后，在 Antigravity 的 **Automations** 面板找到 **`长期记忆自动整理（Memory Anchor）`** 并开启开关即可。
+
+### 常用部署参数
+
+- 自定义定时周期（例如每天 23:00）：
+  `node scripts/deploy.mjs --cron "0 23 * * *"`
+- 手动指定 IANA 时区：
+  `node scripts/deploy.mjs --tz "Asia/Shanghai"`
+- 只装插件、不创建定时任务（纯手动整理模式）：
+  `node scripts/deploy.mjs --skip-automation`
+
+---
+
+## 数据存放与日常使用
+
+所有记忆文件默认保存在 `~/.gemini/memories/`（Windows 为 `%USERPROFILE%\.gemini\memories\`）：
+
+```text
+~/.gemini/memories/
+├── memory_summary.md     # 精简摘要与项目目录（每次新会话自动注入）
+├── MEMORY.md             # 跨项目全局长期记忆（可随时手改）
+├── projects/             # 各工作区专属长期记忆（按需查阅）
+├── raw_memories/         # Phase 1 单会话提取归档
+├── pending/              # 待后台整理的会话登记队列
+└── state.json            # 已处理会话进度记录
+```
+
+- **随时手改**：直接用任意编辑器打开 `MEMORY.md` 或 `memory_summary.md` 修改或删除。
+- **口头操作**：对话中直接说“记住：……”或“删掉关于……的记忆”。
+- **立即整理**：对助手说“立刻整理一下最近的记忆”或输入 `/memory-consolidation`。
+- **查看状态**：
+  `node ~/.gemini/config/plugins/memory-anchor/scripts/memory_helper.mjs status`
+
+## 校验插件包
+
+```bash
+agy plugin validate --strict .
+```
