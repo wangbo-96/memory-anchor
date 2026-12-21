@@ -42,13 +42,17 @@
     <main class="content">
       <!-- 1. 定时、夜间免打扰与 Automations 策略设置 -->
       <section id="panel-schedule" class="panel active" role="tabpanel">
-        <!-- 后台 Automations 实时运行状态条 -->
+        <!-- 插件内置后台调度器实时运行状态条 -->
         <div id="live-banner" class="live-banner">
           <div class="live-left">
             <span id="live-dot" class="status-dot"></span>
-            <div>
-              <div id="live-title" class="live-title">正在读取后台定时任务状态...</div>
+            <div class="live-body">
+              <div id="live-title" class="live-title">正在读取内置定时整理状态...</div>
               <div id="live-sub" class="live-sub"></div>
+              <details id="live-logs-box" class="logs-box hidden">
+                <summary>查看最近调度日志</summary>
+                <pre id="live-logs-pre" class="logs-pre"></pre>
+              </details>
             </div>
           </div>
         </div>
@@ -163,7 +167,7 @@
           <div class="card-head">
             <div>
               <h2 class="card-title">整理模型与执行策略</h2>
-              <p class="card-desc">直接同步到 Automations 后台任务配置；启用/停用总开关出于安全限制仍在左侧 Automations 面板中控制。</p>
+              <p class="card-desc">定时整理已内置在 Memory Anchor 插件中（不占用左侧 Automations 列表），启停总开关随插件本身控制。</p>
             </div>
           </div>
 

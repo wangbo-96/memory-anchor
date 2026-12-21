@@ -250,44 +250,54 @@
     const dot = $("live-dot");
     const title = $("live-title");
     const sub = $("live-sub");
+    const logsBox = $("live-logs-box");
+    const logsPre = $("live-logs-pre");
+
+    if (live && Array.isArray(live.recentLogs) && live.recentLogs.length > 0) {
+      logsPre.textContent = live.recentLogs.join("\n");
+      logsBox.classList.remove("hidden");
+    } else {
+      logsPre.textContent = "";
+      logsBox.classList.add("hidden");
+    }
 
     if (!live || !live.available) {
       dot.className = "status-dot";
-      title.textContent = "后台定时任务状态：暂无法连接本地调度服务";
+      title.textContent = "内置定时整理状态：暂无法连接本地调度服务";
       sub.textContent = "仍可正常修改并保存设置，保存后在 Antigravity 桌面端会自动生效。";
       return;
     }
 
     if (!live.discovered) {
       dot.className = "status-dot disabled";
-      title.textContent = "后台定时任务：尚未发现配置";
-      sub.textContent = "点下方“保存全部设置并生效”生成配置，然后去左侧 Automations 面板开启开关。";
+      title.textContent = "内置定时整理：尚未初始化";
+      sub.textContent = "点下方“保存全部设置并生效”即可在插件内部生成定时整理配置。";
       return;
     }
 
     if (!live.enabled) {
       dot.className = "status-dot disabled";
-      title.textContent = "后台定时任务：已停用（DISABLED）";
+      title.textContent = "内置定时整理：待启用（DISABLED）";
       sub.textContent =
-        "如需自动定时运行，请打开左侧 Automations 面板，开启“长期记忆自动整理（Memory Anchor）”总开关。";
+        "请在 Customizations > Installed > memory-anchor 页面确认开启插件并批准权限即可启动。";
       return;
     }
 
     if (live.status === "SIDECAR_STATUS_ERRORED") {
       dot.className = "status-dot error";
-      title.textContent = "后台定时任务：已启用但运行异常";
-      sub.textContent = live.lastError || "请检查 Cron 表达式或 Automations 日志。";
+      title.textContent = "内置定时整理：已启用但运行异常";
+      sub.textContent = live.lastError || "请展开下方日志或检查 Cron 表达式。";
       return;
     }
 
     if (live.status === "SIDECAR_STATUS_RUNNING") {
       dot.className = "status-dot running";
-      title.textContent = "后台定时任务：运行中";
+      title.textContent = "内置定时整理：运行中（已隐藏于插件内部）";
       const parts = [];
       if (live.nextRunUtc) {
         const localNext = formatLocalTime(live.nextRunUtc);
         const localBy = live.willRunByUtc ? formatLocalTime(live.willRunByUtc) : "";
-        parts.push(localBy ? `下次整理：${localNext}（约 ${localBy} 前触发）` : `下次整理：${localNext}`);
+        parts.push(localBy ? `下次巡检：${localNext}（约 ${localBy} 前触发）` : `下次巡检：${localNext}`);
       }
       if (live.activeSchedule) {
         parts.push(`当前生效：${live.activeSchedule}`);
@@ -297,7 +307,7 @@
     }
 
     dot.className = "status-dot running";
-    title.textContent = `后台定时任务：已启用（${live.status || "启动中"}）`;
+    title.textContent = `内置定时整理：已启用（${live.status || "启动中"}）`;
     sub.textContent = live.lastError || "正在初始化调度器...";
   }
 

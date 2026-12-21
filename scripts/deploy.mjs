@@ -4,7 +4,9 @@
  * 在任意一台安装了 Antigravity 和 Node.js 的电脑上执行即可完成安装或升级：
  * 1. 将插件文件复制到全局插件目录 ~/.gemini/config/plugins/memory-anchor/（已在该目录时跳过自复制）。
  * 2. 初始化全局长期记忆目录 ~/.gemini/memories/（已有记忆文件绝不覆盖）。
- * 3. 生成或无损更新定时整理配置 ~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json：
+ * 3. 在插件内部生成或无损更新定时整理配置
+ *    ~/.gemini/config/plugins/memory-anchor/sidecars/consolidator/sidecar.json
+ *    （不再在全局 Automations 面板中多出独立任务，如存在旧版独立任务会自动无损迁移并清理）：
  *    - 首次安装：默认夜间 21:00 到次日 8:00 免打扰（8:00-20:00 每小时整点），自动检测本机时区；
  *    - 已有配置升级：自动保留本机原有的频率、免打扰时段、时区、模型与策略参数，仅平滑升级脚本结构；
  *    - 绝不修改 config.json，严格遵守 Antigravity 权限模型。
@@ -359,7 +361,7 @@ function main() {
   let automationResult = null;
   let preservedExistingConfig = false;
   if (!options.skipAutomation) {
-    const existing = parseCurrentSchedule(configDir, memoryRoot);
+    const existing = parseCurrentSchedule(configDir, memoryRoot, installedPluginDir);
     const merged = mergeScheduleAndStrategy(options, existing);
     preservedExistingConfig = merged.preservedExistingConfig;
     automationResult = writeAutomationConfig(
@@ -395,7 +397,8 @@ function main() {
             schedule: automationResult.scheduleString,
             scheduleSummary: automationResult.summaryLabel,
             strategy: automationResult.strategy,
-            note: "首次创建定时任务默认处于停用（DISABLED）状态，请在 Antigravity 中点击启用卡片或前往 Automations 面板手动启用；若此前已启用，更新配置后会自动按新排期重载。",
+            removedLegacyStandalone: automationResult.removedLegacyStandalone,
+            note: "定时整理已内置于 memory-anchor 插件中（不占用 Automations 列表）；其启停随插件本身控制，如首次启用触发权限审查，请在插件管理页确认启用即可。",
           }
         : null,
       selfTest,

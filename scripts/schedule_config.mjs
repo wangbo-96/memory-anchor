@@ -11,7 +11,9 @@ import path from "node:path";
 import { getMemoryRoot, writeJsonAtomic } from "./memory_core.mjs";
 
 export const PLUGIN_NAME = "memory-anchor";
-export const CONSOLIDATOR_SIDECAR_ID = "memory-anchor-consolidator";
+// 合并进插件内部后的 sidecar ID（不再占用全局 Automations 独立列表）
+export const CONSOLIDATOR_SIDECAR_ID = `${PLUGIN_NAME}/consolidator`;
+export const LEGACY_STANDALONE_SIDECAR_ID = "memory-anchor-consolidator";
 export const DEFAULT_QUIET_HOURS = "21-8";
 export const DEFAULT_IDLE_MINUTES = 15;
 export const DEFAULT_MAX_SESSIONS = 10;
@@ -35,11 +37,22 @@ export function detectLocalTimezone() {
 }
 
 /**
- * 返回定时整理任务 sidecar.json 的标准路径。
+ * 返回插件内置定时整理任务 sidecar.json 的标准路径。
  */
-export function getConsolidatorSidecarPath(configDir) {
+export function getConsolidatorSidecarPath(configDir, installedPluginDir) {
+  if (installedPluginDir) {
+    return path.join(installedPluginDir, "sidecars", "consolidator", "sidecar.json");
+  }
   const baseDir = configDir || path.join(os.homedir(), ".gemini", "config");
-  return path.join(baseDir, "sidecars", CONSOLIDATOR_SIDECAR_ID, "sidecar.json");
+  return path.join(baseDir, "plugins", PLUGIN_NAME, "sidecars", "consolidator", "sidecar.json");
+}
+
+/**
+ * 返回旧版独立 Automations 目录路径（用于从旧版本无损迁移并自动清理）。
+ */
+export function getLegacyStandaloneSidecarDir(configDir) {
+  const baseDir = configDir || path.join(os.homedir(), ".gemini", "config");
+  return path.join(baseDir, "sidecars", LEGACY_STANDALONE_SIDECAR_ID);
 }
 
 /**
@@ -419,10 +432,16 @@ function detectContiguousQuietWindow(quietHours) {
 }
 
 /**
- * 从现有定时任务 sidecar.json 解析出完整设置（排期、模型、整理策略与界面状态）。
+ * 从现有定时任务 sidecar.json 解析出完整设置（优先读插件内置路径，兼容读取旧版独立路径以便无损迁移）。
  */
-export function parseCurrentSchedule(configDir, memoryRoot) {
-  const sidecarPath = getConsolidatorSidecarPath(configDir);
+export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) {
+  const primarySidecarPath = getConsolidatorSidecarPath(configDir, installedPluginDir);
+  const legacySidecarPath = path.join(getLegacyStandaloneSidecarDir(configDir), "sidecar.json");
+  const sidecarPath = fs.existsSync(primarySidecarPath)
+    ? primarySidecarPath
+    : fs.existsSync(legacySidecarPath)
+      ? legacySidecarPath
+      : primarySidecarPath;
   const fallbackTz = detectLocalTimezone();
 
   const defaults = {
@@ -600,7 +619,8 @@ export function parseCurrentSchedule(configDir, memoryRoot) {
 }
 
 /**
- * 按本机真实绝对路径生成或更新定时自动整理配置（sidecar.json）。
+ * 将定时整理任务配置写入插件内置目录（plugins/memory-anchor/sidecars/consolidator/sidecar.json），
+ * 若检测到旧版独立 Automations 目录则自动清理，避免重复任务且不再占用 Automations 列表。
  * 绝不触碰 config.json，严格遵守 Antigravity 权限模型。
  */
 export function writeAutomationConfig(
@@ -611,7 +631,7 @@ export function writeAutomationConfig(
   timeZone,
   strategyRaw = {}
 ) {
-  const sidecarPath = getConsolidatorSidecarPath(configDir);
+  const sidecarPath = getConsolidatorSidecarPath(configDir, installedPluginDir);
   const strategy = normalizeStrategyOptions(strategyRaw);
 
   const gateScript = path.join(installedPluginDir, "scripts", "consolidation_gate.mjs");
@@ -661,6 +681,18 @@ export function writeAutomationConfig(
 
   writeJsonAtomic(sidecarPath, sidecarConfig);
 
+  // 自动清理旧版独立 Automations 目录，避免重复运行并在 Automations 面板中彻底隐藏
+  let removedLegacyStandalone = false;
+  const legacyDir = getLegacyStandaloneSidecarDir(configDir);
+  if (fs.existsSync(legacyDir)) {
+    try {
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+      removedLegacyStandalone = true;
+    } catch {
+      // 忽略清理异常
+    }
+  }
+
   // 同步记录 UI 还原提示，确保界面再次打开时准确回显频率和免打扰起止点
   if (scheduleInfo.uiMeta) {
     writeJsonAtomic(getScheduleUiMetaPath(memoryRoot), {
@@ -674,5 +706,6 @@ export function writeAutomationConfig(
     scheduleString,
     summaryLabel: scheduleInfo.summaryLabel,
     strategy,
+    removedLegacyStandalone,
   };
 }

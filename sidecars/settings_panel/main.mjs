@@ -433,27 +433,39 @@ function parseSchedulerLogs(logsText, sidecarId) {
   let activeSchedule = "";
   let nextRunUtc = "";
   let willRunByUtc = "";
+  const recentLogs = [];
 
   for (const line of tail.split(/\r?\n/)) {
-    const startMatch = line.match(/=== sidecar "[^"]+" started at ([^\s=]+) ===/);
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    recentLogs.push(trimmed);
+    const startMatch = trimmed.match(/=== sidecar "[^"]+" started at ([^\s=]+) ===/);
     if (startMatch) {
       lastStartedAt = startMatch[1];
     }
-    const schedMatch = line.match(/Scheduler started for schedule:\s*"([^"]+)"/);
+    const schedMatch = trimmed.match(/Scheduler started for schedule:\s*"([^"]+)"/);
     if (schedMatch) {
       activeSchedule = schedMatch[1];
     }
-    const nextMatch = line.match(/\(at ([0-9-]+\s+[0-9:]+\s+UTC)\)/);
+    const nextMatch = trimmed.match(/\(at ([0-9-]+\s+[0-9:]+\s+UTC)\)/);
     if (nextMatch) {
       nextRunUtc = nextMatch[1];
     }
-    const byMatch = line.match(/will run by ([0-9-]+\s+[0-9:]+\s+UTC)/);
+    const byMatch = trimmed.match(/will run by ([0-9-]+\s+[0-9:]+\s+UTC)/);
     if (byMatch) {
       willRunByUtc = byMatch[1];
     }
   }
 
-  return { lastStartedAt, activeSchedule, nextRunUtc, willRunByUtc };
+  return {
+    lastStartedAt,
+    activeSchedule,
+    nextRunUtc,
+    willRunByUtc,
+    recentLogs: recentLogs.slice(-12),
+  };
 }
 
 async function fetchLiveAutomationStatus() {
@@ -597,7 +609,7 @@ async function buildOverviewPayload() {
       lastConsolidatedAt: state.lastConsolidatedAt || "",
       locked: fs.existsSync(path.join(memoryRoot, ".consolidate.lock")),
     },
-    schedule: parseCurrentSchedule(configDir, memoryRoot),
+    schedule: parseCurrentSchedule(configDir, memoryRoot, PLUGIN_ROOT),
     liveStatus,
     files,
   };
@@ -716,7 +728,7 @@ app.api(
     return {
       ok: true,
       written,
-      schedule: parseCurrentSchedule(configDir, memoryRoot),
+      schedule: parseCurrentSchedule(configDir, memoryRoot, PLUGIN_ROOT),
     };
   },
   "POST"

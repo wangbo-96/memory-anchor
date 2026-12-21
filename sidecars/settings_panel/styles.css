@@ -209,6 +209,39 @@ body {
   display: flex;
   align-items: flex-start;
   gap: 10px;
+  width: 100%;
+}
+
+.live-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.logs-box {
+  margin-top: 8px;
+}
+
+.logs-box summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--ma-muted);
+  user-select: none;
+}
+
+.logs-pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  background: var(--ma-bg);
+  border: 1px solid var(--ma-border);
+  border-radius: 6px;
+  font-family: var(--ma-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ma-muted);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 180px;
+  overflow-y: auto;
 }
 
 .status-dot {

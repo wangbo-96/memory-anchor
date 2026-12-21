@@ -38,15 +38,15 @@
    ```
    - 该脚本会自动把插件安装到全局目录 `~/.gemini/config/plugins/memory-anchor/`；
    - 自动初始化 `~/.gemini/memories/`（绝不覆盖已有记忆文件）；
-   - 自动检测当前电脑的真实用户路径与本地 IANA 时区，生成专属定时整理配置 `~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json`（默认 **21:00-08:00 夜间免打扰**，仅在每天 `8:00-20:00` 整点检查一次；可通过 `--quiet-hours`、`--active-hours`、`--cron` 和 `--tz` 随时自定义）；
-   - 在临时目录执行端到端自检，验证钩子和脱敏流程正常运行。
+   - 自动检测当前电脑的真实用户路径与本地 IANA 时区，在插件内部生成专属定时整理配置 `~/.gemini/config/plugins/memory-anchor/sidecars/consolidator/sidecar.json`（不占用左侧 Automations 列表；默认 **21:00-08:00 夜间免打扰**，仅在每天 `8:00-20:00` 整点检查一次；可通过侧边栏或参数随时自定义）；
+   - 如检测到旧版独立 Automations 任务，会自动无损迁移原配置并清理旧目录；
+   - 在临时目录执行端到端自检，验证钩子、门卫脚本和脱敏流程正常运行。
    - 如已通过 `agy plugin install` 装好插件，也可直接运行：
      `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only`
-3. 严禁直接修改 `~/.gemini/config/config.json` 或替用户私自启用定时任务。
-4. 验证插件与定时任务已被 Antigravity 发现后，在回复中给出：
-   - 插件管理入口链接：`[memory-anchor](customization://memory-anchor)`
-   - 定时任务启用卡片（独立成行，提醒用户默认处于停用状态，点击 **Enable** 后即生效）：
-     `<automation-card sidecar-id="memory-anchor-consolidator"></automation-card>`
+3. 严禁直接修改 `~/.gemini/config/config.json` 或替用户私自启用插件。
+4. 验证插件已被 Antigravity 发现后，在回复中给出：
+   - 插件管理入口链接：`[memory-anchor](customization://memory-anchor)`（若因插件内置定时任务权限审查而处于停用状态，引导用户点此链接确认开启即可）
+   - 插件正常运行后，可给出侧边栏直达按钮：`[Memory Anchor](sidecar://memory-anchor/settings_panel/)`
 
 ---
 
@@ -66,7 +66,7 @@ agy plugin install https://github.com/wangbo-96/memory-anchor
 node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-automation-only
 ```
 
-部署完成后，在 Antigravity 的 **Automations** 面板找到 **`长期记忆自动整理（Memory Anchor）`** 并开启开关即可。
+部署完成后，定时整理已内置于插件中（不会在 Automations 列表多出独立条目）。如首次安装因权限审查使插件处于待启用状态，到 **Customizations > Installed** 打开 **`memory-anchor`** 点一下启用即可。
 
 ### 常用部署参数（支持随时手动调整夜间免打扰）
 
@@ -80,7 +80,7 @@ node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-aut
   `node scripts/deploy.mjs --tz "Asia/Shanghai"`
 - 指定整理使用的模型与策略（例如使用最省额度的 `flash_lite`，闲置 30 分钟再整理）：
   `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --model "flash_lite" --idle-minutes 30 --max-sessions 15`
-- 也可以直接在内置侧边栏 `[Memory Anchor](sidecar://memory-anchor/settings_panel/)` 中可视化调整全部排期、模型与策略参数（后台定时任务的启用/停用总开关出于安全限制仍在左侧 **Automations** 面板中控制）。
+- 也可以直接在内置侧边栏 `[Memory Anchor](sidecar://memory-anchor/settings_panel/)` 中可视化调整全部排期、模型与策略参数，并查看最近调度日志（定时任务已内置在插件内，启停随插件本身控制）。
 - 只装插件、不创建定时任务（纯手动整理模式）：
   `node scripts/deploy.mjs --skip-automation`
 

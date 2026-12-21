@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "Memory Anchor 设置",
-  "description": "可视化管理 Memory Anchor 长期记忆与零消耗定时整理：调整运行频率、夜间免打扰、整理模型与策略，支持在线检查与一键无损更新，查看实时运行状态并编辑本地记忆文件。",
+  "description": "可视化管理 Memory Anchor 长期记忆与插件内置零消耗定时整理：调整运行频率、夜间免打扰、整理模型与策略，支持在线检查与一键无损更新，查看实时运行状态与调度日志，并编辑本地记忆文件。",
   "has_web_ui": true,
   "ui_config": {
     "display_name": "Memory Anchor",
