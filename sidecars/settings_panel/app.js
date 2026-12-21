@@ -3,14 +3,15 @@
  */
 (() => {
   const $ = (id) => document.getElementById(id);
+  const PRESET_MODELS = new Set(["", "flash_lite", "flash", "pro"]);
 
-  // 使用 window.sidecar.fetch 自动附带安全令牌；脱离宿主独立打开时回退到浏览器 fetch
   function apiFetch(url, options) {
-    const fn = window.sidecar && window.sidecar.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    const fn =
+      window.sidecar && window.sidecar.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
     return fn(url, options);
   }
 
-  // 根据宿主注入的 --background 亮度同步明暗色标记，确保原生下拉框与状态色匹配主题
+  // 根据宿主注入的 --background 亮度同步明暗色标记，确保原生控件和状态色跟随主题
   function syncThemeScheme() {
     const probe = document.createElement("span");
     probe.style.cssText = "position:absolute;visibility:hidden;color:var(--background, #f7f7f8)";
@@ -23,10 +24,7 @@
       return;
     }
     const scale = color.startsWith("color(") ? 1 : 255;
-    const r = nums[0] / scale;
-    const g = nums[1] / scale;
-    const b = nums[2] / scale;
-    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const luminance = (0.2126 * nums[0] + 0.7152 * nums[1] + 0.0722 * nums[2]) / scale;
     const nextTheme = luminance < 0.5 ? "dark" : "light";
     if (document.documentElement.dataset.theme !== nextTheme) {
       document.documentElement.dataset.theme = nextTheme;
@@ -40,28 +38,37 @@
   });
 
   const state = {
-    overview: null,
+    cadence: "hourly",
     currentFileKey: "memory_summary.md",
     dirty: false,
+    reloadTimer: null,
   };
 
-  function padHour(hour) {
-    return `${String(hour).padStart(2, "0")}:00`;
+  function pad2(num) {
+    return String(num).padStart(2, "0");
   }
 
-  function formatLocalTime(isoText) {
-    if (!isoText) {
-      return "尚未整理";
+  function padHour(hour) {
+    return `${pad2(hour)}:00`;
+  }
+
+  function formatLocalTime(isoOrUtcText) {
+    if (!isoOrUtcText) {
+      return "";
     }
-    const date = new Date(isoText);
+    let normalized = String(isoOrUtcText).trim();
+    // 调度器日志格式为 "2026-12-21 08:00:00 UTC"，转为标准 ISO 方便浏览器换算本地时间
+    const utcMatch = normalized.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+UTC$/);
+    if (utcMatch) {
+      normalized = `${utcMatch[1]}T${utcMatch[2]}Z`;
+    }
+    const date = new Date(normalized);
     if (Number.isNaN(date.getTime())) {
-      return isoText;
+      return isoOrUtcText;
     }
-    const m = String(date.getMonth() + 1).padStart(2, "0");
-    const d = String(date.getDate()).padStart(2, "0");
-    const hh = String(date.getHours()).padStart(2, "0");
-    const mm = String(date.getMinutes()).padStart(2, "0");
-    return `${m}-${d} ${hh}:${mm}`;
+    return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(
+      date.getMinutes()
+    )}`;
   }
 
   function showMsg(el, text, level) {
@@ -69,62 +76,24 @@
     el.className = level ? `inline-msg ${level}` : "inline-msg";
   }
 
-  // 初始化 00:00 - 23:00 小时下拉选项
-  function initHourSelects() {
-    const startSel = $("quiet-start");
-    const endSel = $("quiet-end");
+  function initTimeSelects() {
     for (let h = 0; h < 24; h += 1) {
-      const opt1 = document.createElement("option");
-      opt1.value = String(h);
-      opt1.textContent = padHour(h);
-      startSel.appendChild(opt1);
-
-      const opt2 = document.createElement("option");
-      opt2.value = String(h);
-      opt2.textContent = padHour(h);
-      endSel.appendChild(opt2);
-    }
-  }
-
-  // 按当前表单值计算 24 小时运行分布与 cron 预览
-  function computePreview() {
-    const useCustom = $("use-custom-cron").checked;
-    const tz = $("input-tz").value.trim() || "Asia/Shanghai";
-
-    if (useCustom) {
-      const cron = $("input-cron").value.trim() || "0 8-20 * * *";
-      return {
-        activeSet: parseActiveHoursPreview(cron),
-        previewText: `CRON_TZ=${tz} ${cron}`,
-      };
-    }
-
-    const quietEnabled = $("quiet-enabled").checked;
-    if (!quietEnabled) {
-      const all = new Set();
-      for (let h = 0; h < 24; h += 1) {
-        all.add(h);
-      }
-      return {
-        activeSet: all,
-        previewText: `CRON_TZ=${tz} 0 * * * *（全天每小时整点运行）`,
-      };
-    }
-
-    const start = Number($("quiet-start").value);
-    const end = Number($("quiet-end").value);
-    const active = [];
-    for (let h = 0; h < 24; h += 1) {
-      const isQuiet = start < end ? h >= start && h < end : h >= start || h < end;
-      if (!isQuiet) {
-        active.push(h);
+      const label = padHour(h);
+      for (const id of ["quiet-start", "quiet-end", "daily-hour"]) {
+        const opt = document.createElement("option");
+        opt.value = String(h);
+        opt.textContent = label;
+        $(id).appendChild(opt);
       }
     }
-    const cronHours = compressHours(active);
-    return {
-      activeSet: new Set(active),
-      previewText: `CRON_TZ=${tz} 0 ${cronHours} * * *（${padHour(start)} - ${padHour(end)} 休息）`,
-    };
+
+    const minSel = $("daily-minute");
+    for (let m = 0; m < 60; m += 5) {
+      const opt = document.createElement("option");
+      opt.value = String(m);
+      opt.textContent = `${pad2(m)} 分`;
+      minSel.appendChild(opt);
+    }
   }
 
   function compressHours(hours) {
@@ -150,9 +119,9 @@
     return ranges.join(",");
   }
 
-  function parseActiveHoursPreview(cronText) {
+  function parseCronHourPreview(cronText) {
     const set = new Set();
-    const fields = cronText.split(/\s+/);
+    const fields = String(cronText || "").trim().split(/\s+/);
     if (fields.length !== 5) {
       return set;
     }
@@ -163,10 +132,19 @@
       }
       return set;
     }
+    const stepAll = hourField.match(/^\*\/(\d+)$/);
+    if (stepAll && Number(stepAll[1]) > 0) {
+      const step = Number(stepAll[1]);
+      for (let h = 0; h < 24; h += step) {
+        set.add(h);
+      }
+      return set;
+    }
     for (const piece of hourField.split(",")) {
-      const m = piece.trim().match(/^(\d{1,2})-(\d{1,2})$/);
+      const m = piece.trim().match(/^(\d{1,2})-(\d{1,2})(?:\/(\d+))?$/);
       if (m) {
-        for (let h = Number(m[1]); h <= Number(m[2]) && h < 24; h += 1) {
+        const st = m[3] ? Number(m[3]) : 1;
+        for (let h = Number(m[1]); h <= Number(m[2]) && h < 24; h += st) {
           set.add(h);
         }
       } else if (/^\d{1,2}$/.test(piece.trim())) {
@@ -179,12 +157,81 @@
     return set;
   }
 
+  function computePreview() {
+    const tz = $("input-tz").value.trim() || "Asia/Shanghai";
+
+    if (state.cadence === "custom") {
+      const cron = $("input-cron").value.trim() || "0 8-20 * * *";
+      return {
+        activeSet: parseCronHourPreview(cron),
+        previewText: `CRON_TZ=${tz} ${cron}`,
+      };
+    }
+
+    if (state.cadence === "daily") {
+      const h = Number($("daily-hour").value);
+      const m = Number($("daily-minute").value);
+      return {
+        activeSet: new Set([h]),
+        previewText: `CRON_TZ=${tz} ${m} ${h} * * *（每天 ${pad2(h)}:${pad2(m)} 运行一次）`,
+      };
+    }
+
+    const step = state.cadence === "every_4h" ? 4 : state.cadence === "every_2h" ? 2 : 1;
+    const stepLabel = step === 4 ? "每 4 小时" : step === 2 ? "每 2 小时" : "每小时";
+    const quietEnabled = $("quiet-enabled").checked;
+
+    if (!quietEnabled) {
+      const active = [];
+      for (let h = 0; h < 24; h += step) {
+        active.push(h);
+      }
+      const hourExpr = step === 1 ? "*" : `*/${step}`;
+      return {
+        activeSet: new Set(active),
+        previewText: `CRON_TZ=${tz} 0 ${hourExpr} * * *（全天${stepLabel}整点运行）`,
+      };
+    }
+
+    const start = Number($("quiet-start").value);
+    const end = Number($("quiet-end").value);
+    const activeAll = [];
+    for (let h = 0; h < 24; h += 1) {
+      const isQuiet = start < end ? h >= start && h < end : h >= start || h < end;
+      if (!isQuiet) {
+        activeAll.push(h);
+      }
+    }
+    const stepped = [];
+    for (let i = 0; i < activeAll.length; i += step) {
+      stepped.push(activeAll[i]);
+    }
+    const hourExpr = step === 1 ? compressHours(stepped) : stepped.join(",");
+    return {
+      activeSet: new Set(stepped),
+      previewText: `CRON_TZ=${tz} 0 ${hourExpr} * * *（${padHour(start)} - ${padHour(
+        end
+      )} 休息，白天${stepLabel}运行）`,
+    };
+  }
+
+  function setCadenceUi(nextCadence) {
+    state.cadence = nextCadence;
+    for (const btn of document.querySelectorAll(".seg-btn")) {
+      btn.classList.toggle("active", btn.dataset.cadence === nextCadence);
+    }
+
+    const isIntervalMode =
+      nextCadence === "hourly" || nextCadence === "every_2h" || nextCadence === "every_4h";
+    $("section-quiet").classList.toggle("hidden", !isIntervalMode);
+    $("section-daily").classList.toggle("hidden", nextCadence !== "daily");
+    $("section-custom").classList.toggle("hidden", nextCadence !== "custom");
+    renderSchedulePreview();
+  }
+
   function renderSchedulePreview() {
     const quietEnabled = $("quiet-enabled").checked;
-    const useCustom = $("use-custom-cron").checked;
-
-    $("quiet-controls").classList.toggle("disabled", !quietEnabled || useCustom);
-    $("custom-cron-field").style.display = useCustom ? "flex" : "none";
+    $("quiet-controls").classList.toggle("disabled", !quietEnabled);
 
     const { activeSet, previewText } = computePreview();
     const strip = $("hour-strip");
@@ -192,38 +239,124 @@
     for (let h = 0; h < 24; h += 1) {
       const cell = document.createElement("div");
       cell.className = activeSet.has(h) ? "hour-cell active" : "hour-cell";
-      cell.textContent = String(h).padStart(2, "0");
-      cell.title = activeSet.has(h) ? `${padHour(h)} 整点巡检` : `${padHour(h)} 夜间休息`;
+      cell.textContent = pad2(h);
+      cell.title = activeSet.has(h) ? `${padHour(h)} 会运行` : `${padHour(h)} 休息不跑`;
       strip.appendChild(cell);
     }
     $("schedule-preview").textContent = previewText;
   }
 
+  function renderLiveStatus(live) {
+    const dot = $("live-dot");
+    const title = $("live-title");
+    const sub = $("live-sub");
+
+    if (!live || !live.available) {
+      dot.className = "status-dot";
+      title.textContent = "后台定时任务状态：暂无法连接本地调度服务";
+      sub.textContent = "仍可正常修改并保存设置，保存后在 Antigravity 桌面端会自动生效。";
+      return;
+    }
+
+    if (!live.discovered) {
+      dot.className = "status-dot disabled";
+      title.textContent = "后台定时任务：尚未发现配置";
+      sub.textContent = "点下方“保存全部设置并生效”生成配置，然后去左侧 Automations 面板开启开关。";
+      return;
+    }
+
+    if (!live.enabled) {
+      dot.className = "status-dot disabled";
+      title.textContent = "后台定时任务：已停用（DISABLED）";
+      sub.textContent =
+        "如需自动定时运行，请打开左侧 Automations 面板，开启“长期记忆自动整理（Memory Anchor）”总开关。";
+      return;
+    }
+
+    if (live.status === "SIDECAR_STATUS_ERRORED") {
+      dot.className = "status-dot error";
+      title.textContent = "后台定时任务：已启用但运行异常";
+      sub.textContent = live.lastError || "请检查 Cron 表达式或 Automations 日志。";
+      return;
+    }
+
+    if (live.status === "SIDECAR_STATUS_RUNNING") {
+      dot.className = "status-dot running";
+      title.textContent = "后台定时任务：运行中";
+      const parts = [];
+      if (live.nextRunUtc) {
+        const localNext = formatLocalTime(live.nextRunUtc);
+        const localBy = live.willRunByUtc ? formatLocalTime(live.willRunByUtc) : "";
+        parts.push(localBy ? `下次整理：${localNext}（约 ${localBy} 前触发）` : `下次整理：${localNext}`);
+      }
+      if (live.activeSchedule) {
+        parts.push(`当前生效：${live.activeSchedule}`);
+      }
+      sub.textContent = parts.join(" · ") || "调度器运行正常。";
+      return;
+    }
+
+    dot.className = "status-dot running";
+    title.textContent = `后台定时任务：已启用（${live.status || "启动中"}）`;
+    sub.textContent = live.lastError || "正在初始化调度器...";
+  }
+
+  function applyModelToUi(modelValue) {
+    const val = String(modelValue || "").trim();
+    if (PRESET_MODELS.has(val)) {
+      $("select-model").value = val;
+      $("custom-model-field").classList.add("hidden");
+      $("input-custom-model").value = "";
+    } else {
+      $("select-model").value = "__custom__";
+      $("custom-model-field").classList.remove("hidden");
+      $("input-custom-model").value = val;
+    }
+  }
+
+  function getSelectedModel() {
+    const selected = $("select-model").value;
+    if (selected === "__custom__") {
+      return $("input-custom-model").value.trim();
+    }
+    return selected;
+  }
+
   function applyOverviewToUi(overview) {
-    state.overview = overview;
+    renderLiveStatus(overview.liveStatus);
+
     const st = overview.status;
     $("stat-pending").textContent = String(st.pendingCount);
     $("stat-processed").textContent = String(st.processedCount);
     $("stat-projects").textContent = String(st.projectMemoryCount);
-    $("stat-last").textContent = formatLocalTime(st.lastConsolidatedAt);
+    $("stat-last").textContent = formatLocalTime(st.lastConsolidatedAt) || "尚未整理";
 
     const sc = overview.schedule;
     $("input-tz").value = sc.timeZone || "Asia/Shanghai";
     $("input-cron").value = sc.cronExpr || "0 8-20 * * *";
+    $("quiet-enabled").checked = Boolean(sc.quietEnabled);
     $("quiet-start").value = String(sc.quietStart ?? 21);
     $("quiet-end").value = String(sc.quietEnd ?? 8);
+    $("daily-hour").value = String(sc.dailyHour ?? 20);
 
-    if (sc.mode === "custom") {
-      $("use-custom-cron").checked = true;
-      $("quiet-enabled").checked = true;
-      $("advanced-box").open = true;
-    } else {
-      $("use-custom-cron").checked = false;
-      $("quiet-enabled").checked = Boolean(sc.quietEnabled);
+    // 每日分钟下拉按 5 分钟步进，若原配置不是 5 的倍数则动态补一项
+    const minVal = String(sc.dailyMinute ?? 0);
+    const minSel = $("daily-minute");
+    if (!Array.from(minSel.options).some((o) => o.value === minVal)) {
+      const extra = document.createElement("option");
+      extra.value = minVal;
+      extra.textContent = `${pad2(minVal)} 分`;
+      minSel.appendChild(extra);
     }
-    renderSchedulePreview();
+    minSel.value = minVal;
 
-    // 刷新记忆文件下拉选项
+    applyModelToUi(sc.model || "");
+    $("input-idle-minutes").value = String(sc.idleMinutes ?? 15);
+    $("input-max-sessions").value = String(sc.maxSessions ?? 10);
+    $("select-reuse").value = sc.reuseConversation ? "true" : "false";
+
+    setCadenceUi(sc.cadence || "hourly");
+
     const select = $("memory-select");
     const prevKey = select.value || state.currentFileKey;
     select.innerHTML = "";
@@ -236,6 +369,17 @@
     const stillExists = overview.files.some((f) => f.key === prevKey);
     state.currentFileKey = stillExists ? prevKey : "memory_summary.md";
     select.value = state.currentFileKey;
+  }
+
+  async function refreshLiveStatusOnly() {
+    try {
+      const res = await apiFetch("/api/live-status", { method: "GET" });
+      if (res.ok) {
+        renderLiveStatus(await res.json());
+      }
+    } catch {
+      // 忽略静默刷新异常
+    }
   }
 
   async function loadOverview(alsoLoadFile = false) {
@@ -258,15 +402,19 @@
     const btn = $("btn-save-schedule");
     const msg = $("schedule-msg");
 
-    const useCustom = $("use-custom-cron").checked;
+    const isInterval =
+      state.cadence === "hourly" || state.cadence === "every_2h" || state.cadence === "every_4h";
     const quietEnabled = $("quiet-enabled").checked;
     const quietStart = Number($("quiet-start").value);
     const quietEnd = Number($("quiet-end").value);
-    const timeZone = $("input-tz").value.trim();
-    const cronExpr = $("input-cron").value.trim();
+    const model = getSelectedModel();
 
-    if (!useCustom && quietEnabled && quietStart === quietEnd) {
+    if (isInterval && quietEnabled && quietStart === quietEnd) {
       showMsg(msg, "开始休息和恢复运行不能选同一个整点（如需全天运行请关闭开关）", "err");
+      return;
+    }
+    if ($("select-model").value === "__custom__" && !model) {
+      showMsg(msg, "请填写自定义模型 ID，或切回预设模型档位", "err");
       return;
     }
 
@@ -277,12 +425,18 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          mode: useCustom ? "custom" : "quiet",
+          cadence: state.cadence,
           quietEnabled,
           quietStart,
           quietEnd,
-          timeZone,
-          cronExpr,
+          dailyHour: Number($("daily-hour").value),
+          dailyMinute: Number($("daily-minute").value),
+          cronExpr: $("input-cron").value.trim(),
+          timeZone: $("input-tz").value.trim(),
+          model,
+          idleMinutes: Number($("input-idle-minutes").value),
+          maxSessions: Number($("input-max-sessions").value),
+          reuseConversation: $("select-reuse").value === "true",
         }),
       });
       const data = await res.json();
@@ -291,7 +445,12 @@
       }
       $("input-cron").value = data.schedule.cronExpr;
       renderSchedulePreview();
-      showMsg(msg, "已保存！后台调度器约 10 秒内自动生效。", "ok");
+      showMsg(msg, "已保存！后台调度器约 10 秒内自动热重载，状态条即将自动刷新。", "ok");
+
+      if (state.reloadTimer) {
+        clearTimeout(state.reloadTimer);
+      }
+      state.reloadTimer = setTimeout(refreshLiveStatusOnly, 11500);
     } catch (error) {
       showMsg(msg, `保存失败：${error.message}`, "err");
     } finally {
@@ -377,11 +536,15 @@
     });
   }
 
-  // 绑定快捷预设按钮
+  // 绑定频率分段按钮
+  for (const segBtn of document.querySelectorAll(".seg-btn")) {
+    segBtn.addEventListener("click", () => setCadenceUi(segBtn.dataset.cadence));
+  }
+
+  // 绑定免打扰快捷预设
   for (const chip of document.querySelectorAll(".chip")) {
     chip.addEventListener("click", () => {
       const preset = chip.dataset.preset;
-      $("use-custom-cron").checked = false;
       if (preset === "off") {
         $("quiet-enabled").checked = false;
       } else {
@@ -391,25 +554,28 @@
         $("quiet-end").value = e;
       }
       renderSchedulePreview();
-      showMsg($("schedule-msg"), "已应用预设，点“保存并生效”即可写入。", "");
+      showMsg($("schedule-msg"), "已应用预设，点“保存全部设置并生效”即可写入。", "");
     });
   }
 
-  initHourSelects();
+  initTimeSelects();
 
   $("quiet-enabled").addEventListener("change", renderSchedulePreview);
   $("quiet-start").addEventListener("change", renderSchedulePreview);
   $("quiet-end").addEventListener("change", renderSchedulePreview);
-  $("use-custom-cron").addEventListener("change", renderSchedulePreview);
+  $("daily-hour").addEventListener("change", renderSchedulePreview);
+  $("daily-minute").addEventListener("change", renderSchedulePreview);
   $("input-tz").addEventListener("input", renderSchedulePreview);
   $("input-cron").addEventListener("input", renderSchedulePreview);
+
+  $("select-model").addEventListener("change", () => {
+    $("custom-model-field").classList.toggle("hidden", $("select-model").value !== "__custom__");
+  });
 
   $("btn-save-schedule").addEventListener("click", saveSchedule);
   $("btn-refresh").addEventListener("click", () => loadOverview(true));
 
-  $("memory-select").addEventListener("change", (ev) => {
-    loadMemoryFile(ev.target.value);
-  });
+  $("memory-select").addEventListener("change", (ev) => loadMemoryFile(ev.target.value));
   $("btn-reload-file").addEventListener("click", () => loadMemoryFile(state.currentFileKey));
   $("btn-save-file").addEventListener("click", saveMemoryFile);
 

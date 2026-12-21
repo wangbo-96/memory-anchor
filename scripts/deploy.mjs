@@ -13,7 +13,12 @@
  * 常用选项：
  *   --quiet-hours "21-8"        设置夜间免打扰时段（默认 21-8，即 21:00 到次日 8:00 不运行；传 off 表示全天运行）
  *   --active-hours "8-20"       直接设置允许自动运行的小时段（如 8-20、9-22）
+ *   --cadence "hourly"          设置运行频率（hourly / every_2h / every_4h / daily）
  *   --cron "0 8-20 * * *"       直接自定义完整 5 段 cron 表达式（优先级最高）
+ *   --model "flash"             指定整理模型（default / flash_lite / flash / pro 或自定义模型名）
+ *   --idle-minutes 15           会话闲置多少分钟后再整理（默认 15）
+ *   --max-sessions 10           单次最多整理多少场会话（默认 10）
+ *   --reuse-conversation        每次后台整理复用同一个整理会话（默认每次新开）
  *   --tz "Asia/Shanghai"        指定 IANA 时区（默认自动检测本机时区）
  *   --setup-automation-only     仅初始化记忆库并更新定时任务（适用于已装好插件、只改定时配置的场景）
  *   --skip-automation           仅安装插件与初始化记忆库，不创建定时任务
@@ -187,8 +192,13 @@ function runSelfTest(installedPluginDir) {
 function parseDeployArgs(argv) {
   const options = {
     cron: "",
+    cadence: "",
     quietHours: "",
     activeHours: "",
+    model: "",
+    idleMinutes: undefined,
+    maxSessions: undefined,
+    reuseConversation: false,
     tz: "",
     setupAutomationOnly: false,
     skipAutomation: false,
@@ -203,14 +213,28 @@ function parseDeployArgs(argv) {
       options.skipAutomation = true;
     } else if (arg === "--skip-selftest") {
       options.skipSelfTest = true;
+    } else if (arg === "--reuse-conversation") {
+      options.reuseConversation = true;
     } else if (arg === "--cron" && argv[i + 1] !== undefined) {
       options.cron = String(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--cadence" && argv[i + 1] !== undefined) {
+      options.cadence = String(argv[i + 1]);
       i += 1;
     } else if (arg === "--quiet-hours" && argv[i + 1] !== undefined) {
       options.quietHours = String(argv[i + 1]);
       i += 1;
     } else if (arg === "--active-hours" && argv[i + 1] !== undefined) {
       options.activeHours = String(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--model" && argv[i + 1] !== undefined) {
+      options.model = String(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--idle-minutes" && argv[i + 1] !== undefined) {
+      options.idleMinutes = Number(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--max-sessions" && argv[i + 1] !== undefined) {
+      options.maxSessions = Number(argv[i + 1]);
       i += 1;
     } else if (arg === "--tz" && argv[i + 1] !== undefined) {
       options.tz = String(argv[i + 1]);
@@ -246,7 +270,13 @@ function main() {
       installedPluginDir,
       memoryRoot,
       scheduleInfo,
-      timeZone
+      timeZone,
+      {
+        model: options.model,
+        idleMinutes: options.idleMinutes,
+        maxSessions: options.maxSessions,
+        reuseConversation: options.reuseConversation,
+      }
     );
   }
 

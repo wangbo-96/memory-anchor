@@ -6,7 +6,7 @@
 
 - **开机自动带小抄（`SessionStart` 钩子）**：每次开启新对话，自动把精简版摘要（`memory_summary.md`）注入上下文，并附上当前工作区的专属记忆指针。
 - **下班毫秒级排队（`Stop` 钩子）**：每轮对话结束仅花极短时间登记会话元数据到待整理队列，绝不拖慢聊天，同时自动跳过整理任务本身防止死循环。
-- **内置图形化设置侧边栏（UI Sidecar）**：在 Antigravity 桌面端侧边栏里直接点选夜间免打扰时段（带 24 小时可视化预览），并在线查看与编辑 `memory_summary.md`、`MEMORY.md` 及各项目笔记。
+- **内置图形化设置侧边栏（UI Sidecar）**：在 Antigravity 桌面端侧边栏里一站式管理后台定时频率（每小时 / 每 2 小时 / 每 4 小时 / 每天定时 / 自定义 Cron）、夜间免打扰时段（带 24 小时预览条）、整理模型（`flash_lite` / `flash` / `pro`）、闲置等待时间、单批会话上限、会话复用策略，实时查看后台运行状态与下次触发时间，并在线查看和编辑本地记忆文件。
 - **后台两步脱敏整理（定时自动化 + 技能手册）**：
   - **Phase 1**：只扫闲置超过 15 分钟的新对话，自动用正则涂黑密码、API Key、Token 与私钥为 `[REDACTED_SECRET]`，再做二次把关提取有长期价值的经验；
   - **Phase 2**：与旧记忆对账——重复的合并、冲突的以新纠旧、跨项目与单项目严格隔离，并刷新精简摘要。
@@ -77,7 +77,9 @@ node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-aut
   `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --cron "0 20 * * *"`
 - 手动指定 IANA 时区：
   `node scripts/deploy.mjs --tz "Asia/Shanghai"`
-- 也可以直接在 Antigravity 的 **Automations** 面板中打开 **`长期记忆自动整理（Memory Anchor）`**，或手动编辑 `~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json` 第一条 `args` 里的 cron 表达式来修改时段。
+- 指定整理使用的模型与策略（例如使用最省额度的 `flash_lite`，闲置 30 分钟再整理）：
+  `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --model "flash_lite" --idle-minutes 30 --max-sessions 15`
+- 也可以直接在内置侧边栏 `[Memory Anchor](sidecar://memory-anchor/settings_panel/)` 中可视化调整全部排期、模型与策略参数（后台定时任务的启用/停用总开关出于安全限制仍在左侧 **Automations** 面板中控制）。
 - 只装插件、不创建定时任务（纯手动整理模式）：
   `node scripts/deploy.mjs --skip-automation`
 

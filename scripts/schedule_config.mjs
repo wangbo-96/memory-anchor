@@ -1,18 +1,23 @@
 /**
- * memory-anchor 定时整理排期与配置共用模块（纯 Node.js 标准库，零依赖）。
+ * memory-anchor 定时整理排期、模型与策略共用模块（纯 Node.js 标准库，零依赖）。
  *
  * 供命令行部署脚本（deploy.mjs）和图形化设置侧边栏（settings_panel/main.mjs）共用，
- * 保证两处对夜间免打扰换算、cron 校验与 sidecar.json 读写的行为完全一致。
+ * 保证两处对频率、夜间免打扰、模型档位、整理参数与 sidecar.json 读写的行为完全一致。
  */
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { writeJsonAtomic } from "./memory_core.mjs";
+import { getMemoryRoot, writeJsonAtomic } from "./memory_core.mjs";
 
 export const PLUGIN_NAME = "memory-anchor";
 export const CONSOLIDATOR_SIDECAR_ID = "memory-anchor-consolidator";
 export const DEFAULT_QUIET_HOURS = "21-8";
+export const DEFAULT_IDLE_MINUTES = 15;
+export const DEFAULT_MAX_SESSIONS = 10;
+
+// 允许的模型预设档位（空字符串表示遵循 Antigravity 默认 flash 档）
+const PRESET_MODELS = new Set(["", "default", "flash_lite", "flash", "pro"]);
 
 /**
  * 检测本机 IANA 时区，无法识别时回退为 UTC。
@@ -35,6 +40,14 @@ export function detectLocalTimezone() {
 export function getConsolidatorSidecarPath(configDir) {
   const baseDir = configDir || path.join(os.homedir(), ".gemini", "config");
   return path.join(baseDir, "sidecars", CONSOLIDATOR_SIDECAR_ID, "sidecar.json");
+}
+
+/**
+ * 返回侧边栏 UI 辅助提示文件路径（仅保存频率/免打扰 UI 偏好，sidecar.json 始终为唯一权威配置）。
+ */
+function getScheduleUiMetaPath(memoryRoot) {
+  const root = memoryRoot || getMemoryRoot();
+  return path.join(root, ".schedule_ui.json");
 }
 
 /**
@@ -67,18 +80,22 @@ export function formatCronHours(hours) {
 }
 
 /**
- * 将免打扰时段（如 "21-8" 表示 21:00 到次日 8:00 休息）换算为 cron 的允许运行小时字段。
- * 传入 "off" 或 "none" 时返回 "*"（全天 24 小时运行）。
+ * 根据免打扰起止小时 [start, end) 返回允许运行的小时数组（0-23）。
  */
-export function buildCronHoursFromQuietHours(quietHoursText) {
+function computeActiveHourList(quietHoursText) {
   const raw = String(quietHoursText || "").trim().toLowerCase();
   if (raw === "off" || raw === "none" || raw === "false") {
-    return { cronHours: "*", summaryLabel: "全天每小时整点运行（无夜间免打扰）" };
+    return {
+      quietEnabled: false,
+      quietStart: 21,
+      quietEnd: 8,
+      activeHours: Array.from({ length: 24 }, (_, idx) => idx),
+    };
   }
 
   const match = raw.match(/^(\d{1,2})\s*-\s*(\d{1,2})$/);
   if (!match) {
-    throw new Error(`--quiet-hours 格式无效: "${quietHoursText}"，示例：21-8 或 23-8 或 off`);
+    throw new Error(`免打扰时段格式无效: "${quietHoursText}"，示例：21-8 或 23-8 或 off`);
   }
 
   let start = Number(match[1]);
@@ -90,31 +107,40 @@ export function buildCronHoursFromQuietHours(quietHoursText) {
     end = 0;
   }
   if (start < 0 || start > 23 || end < 0 || end > 23) {
-    throw new Error(`--quiet-hours 小时必须在 0-24 之间: "${quietHoursText}"`);
+    throw new Error(`免打扰小时必须在 0-24 之间: "${quietHoursText}"`);
   }
   if (start === end) {
-    throw new Error(
-      `--quiet-hours 起止小时不能相同: "${quietHoursText}"（若需全天运行请使用 --quiet-hours off）`
-    );
+    throw new Error(`免打扰起止小时不能相同: "${quietHoursText}"（若需全天运行请关闭免打扰或传 off）`);
   }
 
-  // 区间语义为左闭右开 [start, end)：例如 21-8 表示 21:00-07:59 休息，08:00 恢复运行
   const activeHours = [];
   for (let hour = 0; hour < 24; hour += 1) {
-    let isQuiet = false;
-    if (start < end) {
-      isQuiet = hour >= start && hour < end;
-    } else {
-      isQuiet = hour >= start || hour < end;
-    }
+    const isQuiet = start < end ? hour >= start && hour < end : hour >= start || hour < end;
     if (!isQuiet) {
       activeHours.push(hour);
     }
   }
 
-  const cronHours = formatCronHours(activeHours);
-  const startLabel = String(start).padStart(2, "0") + ":00";
-  const endLabel = String(end).padStart(2, "0") + ":00";
+  return {
+    quietEnabled: true,
+    quietStart: start,
+    quietEnd: end,
+    activeHours,
+  };
+}
+
+/**
+ * 将免打扰时段换算为每小时整点 cron 小时字段。
+ */
+export function buildCronHoursFromQuietHours(quietHoursText) {
+  const info = computeActiveHourList(quietHoursText);
+  if (!info.quietEnabled) {
+    return { cronHours: "*", summaryLabel: "全天每小时整点运行（无夜间免打扰）" };
+  }
+
+  const cronHours = formatCronHours(info.activeHours);
+  const startLabel = String(info.quietStart).padStart(2, "0") + ":00";
+  const endLabel = String(info.quietEnd).padStart(2, "0") + ":00";
   return {
     cronHours,
     summaryLabel: `${startLabel}-${endLabel} 夜间休息（仅在小时段 ${cronHours} 整点运行）`,
@@ -139,7 +165,7 @@ export function normalizeActiveHours(activeHoursText) {
       const start = Number(rangeMatch[1]);
       const end = Number(rangeMatch[2]);
       if (start < 0 || start > 23 || end < 0 || end > 23 || start > end) {
-        throw new Error(`--active-hours 范围无效: "${piece}"，应为 0-23 且起始不大于结束`);
+        throw new Error(`运行时段范围无效: "${piece}"，应为 0-23 且起始不大于结束`);
       }
       for (let h = start; h <= end; h += 1) {
         hourSet.add(h);
@@ -151,13 +177,13 @@ export function normalizeActiveHours(activeHoursText) {
     if (singleMatch) {
       const hour = Number(singleMatch[1]);
       if (hour < 0 || hour > 23) {
-        throw new Error(`--active-hours 小时超出 0-23: "${piece}"`);
+        throw new Error(`运行时段小时超出 0-23: "${piece}"`);
       }
       hourSet.add(hour);
       continue;
     }
 
-    throw new Error(`--active-hours 格式无效: "${activeHoursText}"，示例：8-20 或 9-12,14-20`);
+    throw new Error(`运行时段格式无效: "${activeHoursText}"，示例：8-20 或 9-12,14-20`);
   }
 
   const sortedHours = Array.from(hourSet).sort((a, b) => a - b);
@@ -169,7 +195,7 @@ export function normalizeActiveHours(activeHoursText) {
 }
 
 /**
- * 简单校验 5 段标准 cron 表达式（不含前缀时区），防止界面保存非法 cron 导致调度器报错。
+ * 校验 5 段标准 cron 表达式（不含前缀时区）。
  */
 export function validateCronExpression(cronText) {
   const cleaned = String(cronText || "").trim();
@@ -189,8 +215,51 @@ export function validateCronExpression(cronText) {
 }
 
 /**
- * 根据选项计算最终 cron 表达式与人类可读说明。
- * 优先级：cron > activeHours > quietHours（默认 21-8）。
+ * 校验模型参数，返回标准化后的模型值（空字符串代表使用默认档位）。
+ */
+export function normalizeModelOption(rawModel) {
+  const value = String(rawModel || "").trim();
+  if (!value || value === "default") {
+    return "";
+  }
+  if (PRESET_MODELS.has(value)) {
+    return value;
+  }
+  if (!/^[A-Za-z0-9._\-:]+$/.test(value)) {
+    throw new Error(`模型名称包含非法字符: "${value}"`);
+  }
+  return value;
+}
+
+/**
+ * 校验整理策略参数（闲置分钟数、单批会话上限、是否复用对话）。
+ */
+export function normalizeStrategyOptions(rawOptions) {
+  const idleMinutes =
+    rawOptions.idleMinutes === undefined || rawOptions.idleMinutes === ""
+      ? DEFAULT_IDLE_MINUTES
+      : Number(rawOptions.idleMinutes);
+  if (!Number.isInteger(idleMinutes) || idleMinutes < 0 || idleMinutes > 1440) {
+    throw new Error("闲置等待时间必须是 0-1440 之间的整数（单位：分钟）");
+  }
+
+  const maxSessions =
+    rawOptions.maxSessions === undefined || rawOptions.maxSessions === ""
+      ? DEFAULT_MAX_SESSIONS
+      : Number(rawOptions.maxSessions);
+  if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 50) {
+    throw new Error("单次最多整理会话数必须是 1-50 之间的整数");
+  }
+
+  const reuseConversation = Boolean(rawOptions.reuseConversation);
+  const model = normalizeModelOption(rawOptions.model);
+  return { idleMinutes, maxSessions, reuseConversation, model };
+}
+
+/**
+ * 根据选项计算最终 cron 表达式、人类可读说明与 UI 还原元数据。
+ * 支持频率：hourly（默认）、every_2h、every_4h、daily、custom；
+ * CLI 直接传 --cron 或 --active-hours 时同样兼容。
  */
 export function resolveScheduleConfig(options) {
   if (options.cron) {
@@ -200,6 +269,7 @@ export function resolveScheduleConfig(options) {
     return {
       cronExpr: trimmed,
       summaryLabel: `自定义 cron（${withoutPrefix}）`,
+      uiMeta: { cadence: "custom" },
     };
   }
 
@@ -208,113 +278,117 @@ export function resolveScheduleConfig(options) {
     return {
       cronExpr: `0 ${resolved.cronHours} * * *`,
       summaryLabel: resolved.summaryLabel,
+      uiMeta: { cadence: "hourly" },
+    };
+  }
+
+  const cadence = String(options.cadence || "hourly").trim().toLowerCase();
+
+  if (cadence === "daily") {
+    const dailyHour = options.dailyHour === undefined ? 20 : Number(options.dailyHour);
+    const dailyMinute = options.dailyMinute === undefined ? 0 : Number(options.dailyMinute);
+    if (!Number.isInteger(dailyHour) || dailyHour < 0 || dailyHour > 23) {
+      throw new Error("每日运行小时必须是 0-23 的整数");
+    }
+    if (!Number.isInteger(dailyMinute) || dailyMinute < 0 || dailyMinute > 59) {
+      throw new Error("每日运行分钟必须是 0-59 的整数");
+    }
+    const hh = String(dailyHour).padStart(2, "0");
+    const mm = String(dailyMinute).padStart(2, "0");
+    return {
+      cronExpr: `${dailyMinute} ${dailyHour} * * *`,
+      summaryLabel: `每天 ${hh}:${mm} 运行一次`,
+      uiMeta: { cadence: "daily", dailyHour, dailyMinute },
     };
   }
 
   const quietSpec = options.quietHours || DEFAULT_QUIET_HOURS;
-  const resolved = buildCronHoursFromQuietHours(quietSpec);
+  const quietInfo = computeActiveHourList(quietSpec);
+
+  let step = 1;
+  let stepLabel = "每小时";
+  if (cadence === "every_2h") {
+    step = 2;
+    stepLabel = "每 2 小时";
+  } else if (cadence === "every_4h") {
+    step = 4;
+    stepLabel = "每 4 小时";
+  } else if (cadence !== "hourly") {
+    throw new Error(`不支持的运行频率: "${cadence}"`);
+  }
+
+  let cronHours = "*";
+  if (!quietInfo.quietEnabled) {
+    cronHours = step === 1 ? "*" : `*/${step}`;
+  } else {
+    const steppedHours = [];
+    for (let i = 0; i < quietInfo.activeHours.length; i += step) {
+      steppedHours.push(quietInfo.activeHours[i]);
+    }
+    cronHours = step === 1 ? formatCronHours(steppedHours) : steppedHours.join(",");
+  }
+
+  const startLabel = String(quietInfo.quietStart).padStart(2, "0") + ":00";
+  const endLabel = String(quietInfo.quietEnd).padStart(2, "0") + ":00";
+  const summaryLabel = quietInfo.quietEnabled
+    ? `${startLabel}-${endLabel} 夜间休息，白天${stepLabel}整点运行（小时段 ${cronHours}）`
+    : `全天${stepLabel}整点运行（无夜间免打扰）`;
+
   return {
-    cronExpr: `0 ${resolved.cronHours} * * *`,
-    summaryLabel: resolved.summaryLabel,
+    cronExpr: `0 ${cronHours} * * *`,
+    summaryLabel,
+    uiMeta: {
+      cadence,
+      quietEnabled: quietInfo.quietEnabled,
+      quietStart: quietInfo.quietStart,
+      quietEnd: quietInfo.quietEnd,
+    },
   };
 }
 
 /**
- * 从现有定时任务配置解析出界面展示所需的免打扰/时区/cron 信息。
+ * 解析 cron 小时字段为 0-23 的运行小时数组，便于界面绘制 24 小时预览条。
  */
-export function parseCurrentSchedule(configDir) {
-  const sidecarPath = getConsolidatorSidecarPath(configDir);
-  const fallbackTz = detectLocalTimezone();
-
-  if (!fs.existsSync(sidecarPath)) {
-    return {
-      exists: false,
-      sidecarPath,
-      timeZone: fallbackTz,
-      cronExpr: "0 8-20 * * *",
-      fullSchedule: `CRON_TZ=${fallbackTz} 0 8-20 * * *`,
-      mode: "quiet",
-      quietEnabled: true,
-      quietStart: 21,
-      quietEnd: 8,
-      activeHours: [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
-    };
+function expandCronHourField(hourField) {
+  const raw = String(hourField || "").trim();
+  if (raw === "*") {
+    return Array.from({ length: 24 }, (_, idx) => idx);
   }
-
-  const raw = JSON.parse(fs.readFileSync(sidecarPath, "utf8"));
-  const fullSchedule = Array.isArray(raw.args) && raw.args[0] ? String(raw.args[0]).trim() : "";
-
-  let timeZone = fallbackTz;
-  let cronExpr = fullSchedule;
-  const tzMatch = fullSchedule.match(/^(?:CRON_TZ|TZ)=(\S+)\s+(.+)$/);
-  if (tzMatch) {
-    timeZone = tzMatch[1];
-    cronExpr = tzMatch[2].trim();
-  }
-
-  // 解析标准每小时整点表达式（0 <hourSpec> * * *），反推出当前免打扰起止小时
-  let mode = "custom";
-  let quietEnabled = false;
-  let quietStart = 21;
-  let quietEnd = 8;
-  let activeHours = [];
-
-  const fields = cronExpr.split(/\s+/);
-  if (fields.length === 5 && fields[0] === "0" && fields[2] === "*" && fields[3] === "*" && fields[4] === "*") {
-    const hourField = fields[1];
-    if (hourField === "*") {
-      mode = "quiet";
-      quietEnabled = false;
-      activeHours = Array.from({ length: 24 }, (_, idx) => idx);
-    } else {
-      try {
-        const normalized = normalizeActiveHours(hourField);
-        const parts = normalized.cronHours.split(",");
-        const activeSet = new Set();
-        for (const p of parts) {
-          const m = p.match(/^(\d+)-(\d+)$/);
-          if (m) {
-            for (let h = Number(m[1]); h <= Number(m[2]); h += 1) {
-              activeSet.add(h);
-            }
-          } else {
-            activeSet.add(Number(p));
-          }
-        }
-        activeHours = Array.from(activeSet).sort((a, b) => a - b);
-
-        // 检查非运行小时是不是一个连续区间（包括跨午夜），是的话直接映射回免打扰起止小时
-        const quietList = [];
-        for (let h = 0; h < 24; h += 1) {
-          if (!activeSet.has(h)) {
-            quietList.push(h);
-          }
-        }
-        const contiguous = detectContiguousQuietWindow(quietList);
-        if (contiguous) {
-          mode = "quiet";
-          quietEnabled = true;
-          quietStart = contiguous.start;
-          quietEnd = contiguous.end;
-        }
-      } catch {
-        mode = "custom";
+  const stepAllMatch = raw.match(/^\*\/(\d+)$/);
+  if (stepAllMatch) {
+    const step = Number(stepAllMatch[1]);
+    if (step > 0) {
+      const list = [];
+      for (let h = 0; h < 24; h += step) {
+        list.push(h);
       }
+      return list;
     }
   }
 
-  return {
-    exists: true,
-    sidecarPath,
-    timeZone,
-    cronExpr,
-    fullSchedule,
-    mode,
-    quietEnabled,
-    quietStart,
-    quietEnd,
-    activeHours,
-  };
+  const set = new Set();
+  for (const piece of raw.split(",")) {
+    const trimmed = piece.trim();
+    const rangeStep = trimmed.match(/^(\d{1,2})-(\d{1,2})(?:\/(\d+))?$/);
+    if (rangeStep) {
+      const s = Number(rangeStep[1]);
+      const e = Number(rangeStep[2]);
+      const st = rangeStep[3] ? Number(rangeStep[3]) : 1;
+      if (s >= 0 && e <= 23 && s <= e && st > 0) {
+        for (let h = s; h <= e; h += st) {
+          set.add(h);
+        }
+      }
+      continue;
+    }
+    if (/^\d{1,2}$/.test(trimmed)) {
+      const h = Number(trimmed);
+      if (h >= 0 && h <= 23) {
+        set.add(h);
+      }
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b);
 }
 
 /**
@@ -325,8 +399,8 @@ function detectContiguousQuietWindow(quietHours) {
     return null;
   }
   const quietSet = new Set(quietHours);
-  let starts = [];
-  let ends = [];
+  const starts = [];
+  const ends = [];
 
   for (let h = 0; h < 24; h += 1) {
     const prev = (h + 23) % 24;
@@ -345,11 +419,177 @@ function detectContiguousQuietWindow(quietHours) {
 }
 
 /**
+ * 从现有定时任务 sidecar.json 解析出完整设置（排期、模型、整理策略与界面状态）。
+ */
+export function parseCurrentSchedule(configDir, memoryRoot) {
+  const sidecarPath = getConsolidatorSidecarPath(configDir);
+  const fallbackTz = detectLocalTimezone();
+
+  const defaults = {
+    exists: false,
+    sidecarPath,
+    timeZone: fallbackTz,
+    cronExpr: "0 8-20 * * *",
+    fullSchedule: `CRON_TZ=${fallbackTz} 0 8-20 * * *`,
+    cadence: "hourly",
+    mode: "quiet",
+    quietEnabled: true,
+    quietStart: 21,
+    quietEnd: 8,
+    dailyHour: 20,
+    dailyMinute: 0,
+    activeHours: [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+    model: "",
+    idleMinutes: DEFAULT_IDLE_MINUTES,
+    maxSessions: DEFAULT_MAX_SESSIONS,
+    reuseConversation: false,
+  };
+
+  if (!fs.existsSync(sidecarPath)) {
+    return defaults;
+  }
+
+  const raw = JSON.parse(fs.readFileSync(sidecarPath, "utf8"));
+  const args = Array.isArray(raw.args) ? raw.args.map(String) : [];
+  const fullSchedule = args[0] ? args[0].trim() : "";
+
+  let timeZone = fallbackTz;
+  let cronExpr = fullSchedule;
+  const tzMatch = fullSchedule.match(/^(?:CRON_TZ|TZ)=(\S+)\s+(.+)$/);
+  if (tzMatch) {
+    timeZone = tzMatch[1];
+    cronExpr = tzMatch[2].trim();
+  }
+
+  // 解析 reuseConversation、model、idleMinutes 与 maxSessions
+  const reuseConversation = args.includes("--reuse-conversation");
+  let model = "";
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--") {
+      break;
+    }
+    if (args[i].startsWith("--model=")) {
+      model = args[i].slice("--model=".length).trim();
+    } else if (args[i] === "--model" && args[i + 1] && args[i + 1] !== "--") {
+      model = args[i + 1].trim();
+    }
+  }
+
+  const promptText = args.length > 0 ? args[args.length - 1] : "";
+  const idleMatch = promptText.match(/--idle-minutes\s+(\d+)/);
+  const maxMatch = promptText.match(/--max-sessions\s+(\d+)/);
+  const idleMinutes = idleMatch ? Number(idleMatch[1]) : DEFAULT_IDLE_MINUTES;
+  const maxSessions = maxMatch ? Number(maxMatch[1]) : DEFAULT_MAX_SESSIONS;
+
+  // 若辅助 UI 元数据与当前 sidecar.json 的排期一致，直接还原精确频率选择
+  const fields = cronExpr.split(/\s+/);
+  const activeHours = fields.length === 5 ? expandCronHourField(fields[1]) : [];
+
+  let cadence = "custom";
+  let quietEnabled = true;
+  let quietStart = 21;
+  let quietEnd = 8;
+  let dailyHour = 20;
+  let dailyMinute = 0;
+
+  let matchedUiMeta = false;
+  const uiMetaPath = getScheduleUiMetaPath(memoryRoot);
+  if (fs.existsSync(uiMetaPath)) {
+    try {
+      const savedMeta = JSON.parse(fs.readFileSync(uiMetaPath, "utf8"));
+      if (savedMeta && savedMeta.fullSchedule === fullSchedule && savedMeta.cadence) {
+        cadence = savedMeta.cadence;
+        if (typeof savedMeta.quietEnabled === "boolean") {
+          quietEnabled = savedMeta.quietEnabled;
+        }
+        if (Number.isInteger(savedMeta.quietStart)) {
+          quietStart = savedMeta.quietStart;
+        }
+        if (Number.isInteger(savedMeta.quietEnd)) {
+          quietEnd = savedMeta.quietEnd;
+        }
+        if (Number.isInteger(savedMeta.dailyHour)) {
+          dailyHour = savedMeta.dailyHour;
+        }
+        if (Number.isInteger(savedMeta.dailyMinute)) {
+          dailyMinute = savedMeta.dailyMinute;
+        }
+        matchedUiMeta = true;
+      }
+    } catch {
+      // 忽略损坏的辅助提示文件，回退到直接解析 cron
+    }
+  }
+
+  if (!matchedUiMeta && fields.length === 5 && fields[2] === "*" && fields[3] === "*" && fields[4] === "*") {
+    if (/^\d{1,2}$/.test(fields[0]) && /^\d{1,2}$/.test(fields[1])) {
+      cadence = "daily";
+      dailyMinute = Number(fields[0]);
+      dailyHour = Number(fields[1]);
+    } else if (fields[0] === "0") {
+      if (fields[1] === "*") {
+        cadence = "hourly";
+        quietEnabled = false;
+      } else if (fields[1] === "*/2") {
+        cadence = "every_2h";
+        quietEnabled = false;
+      } else if (fields[1] === "*/4") {
+        cadence = "every_4h";
+        quietEnabled = false;
+      } else {
+        const activeSet = new Set(activeHours);
+        const quietList = [];
+        for (let h = 0; h < 24; h += 1) {
+          if (!activeSet.has(h)) {
+            quietList.push(h);
+          }
+        }
+        const contiguous = detectContiguousQuietWindow(quietList);
+        if (contiguous) {
+          cadence = "hourly";
+          quietEnabled = true;
+          quietStart = contiguous.start;
+          quietEnd = contiguous.end;
+        }
+      }
+    }
+  }
+
+  return {
+    exists: true,
+    sidecarPath,
+    timeZone,
+    cronExpr,
+    fullSchedule,
+    cadence,
+    mode: cadence === "custom" ? "custom" : "quiet",
+    quietEnabled,
+    quietStart,
+    quietEnd,
+    dailyHour,
+    dailyMinute,
+    activeHours,
+    model,
+    idleMinutes,
+    maxSessions,
+    reuseConversation,
+  };
+}
+
+/**
  * 按本机真实绝对路径生成或更新定时自动整理配置（sidecar.json）。
  * 绝不触碰 config.json，严格遵守 Antigravity 权限模型。
  */
-export function writeAutomationConfig(configDir, installedPluginDir, memoryRoot, scheduleInfo, timeZone) {
+export function writeAutomationConfig(
+  configDir,
+  installedPluginDir,
+  memoryRoot,
+  scheduleInfo,
+  timeZone,
+  strategyRaw = {}
+) {
   const sidecarPath = getConsolidatorSidecarPath(configDir);
+  const strategy = normalizeStrategyOptions(strategyRaw);
 
   const helperScript = path.join(installedPluginDir, "scripts", "memory_helper.mjs");
   const skillFile = path.join(installedPluginDir, "skills", "memory-consolidation", "SKILL.md");
@@ -366,17 +606,30 @@ export function writeAutomationConfig(configDir, installedPluginDir, memoryRoot,
   const promptText =
     `[MEMORY_CONSOLIDATION_JOB] 请阅读技能文件 ${skillFile}，` +
     `严格按照其中的两步整理流程（Phase 1 单会话脱敏提取 + Phase 2 跨会话合并去重并刷新摘要）整理待处理会话。` +
-    `步骤：1）先执行命令 node ${helperArg} prepare --idle-minutes 15 --max-sessions 10；` +
+    `步骤：1）先执行命令 node ${helperArg} prepare --idle-minutes ${strategy.idleMinutes} --max-sessions ${strategy.maxSessions}；` +
     `2）如果输出 status 为 noop 或 locked，直接汇报状态并结束；` +
     `3）如果 status 为 ready，按手册逐个完成脱敏提取、更新 ${globalMemoryFile}、相关项目记忆文件及 ${summaryFile}；` +
     `4）最后务必执行 node ${helperArg} complete --all-staged 标记完成并释放锁（若中途失败无法继续则执行 release-lock）。`;
 
+  // 严格遵守 Antigravity schedule sidecar 位置参数规范：
+  // [<cron>, (--reuse-conversation), agentapi, new-conversation, (--model=<m>), --, <prompt>]
+  const args = [scheduleString];
+  if (strategy.reuseConversation) {
+    args.push("--reuse-conversation");
+  }
+  args.push("agentapi", "new-conversation");
+  if (strategy.model) {
+    args.push(`--model=${strategy.model}`);
+  }
+  args.push("--", promptText);
+
+  const modelDesc = strategy.model ? `模型 ${strategy.model}` : "默认模型（flash）";
   const sidecarConfig = {
     builtin: "schedule",
-    args: [scheduleString, "agentapi", "new-conversation", "--", promptText],
+    args,
     restart_policy: "always",
     display_name: "长期记忆自动整理（Memory Anchor）",
-    description: `仿 Codex 长期记忆整理：按 ${timeZone} 时区执行，${scheduleInfo.summaryLabel}（cron: ${cronExpr}），仅整理闲置超过 15 分钟的新对话，无新对话时直接跳过；可在 Memory Anchor 侧边栏设置页随时修改。`,
+    description: `仿 Codex 长期记忆整理：按 ${timeZone} 时区执行，${scheduleInfo.summaryLabel}，${modelDesc}，整理闲置超过 ${strategy.idleMinutes} 分钟的会话（单批上限 ${strategy.maxSessions} 场）；可在 Memory Anchor 侧边栏设置页随时修改。`,
     agent_permissions: {
       access_grants: [
         `command(node ${helperArg})`,
@@ -388,5 +641,19 @@ export function writeAutomationConfig(configDir, installedPluginDir, memoryRoot,
   };
 
   writeJsonAtomic(sidecarPath, sidecarConfig);
-  return { sidecarPath, scheduleString, summaryLabel: scheduleInfo.summaryLabel };
+
+  // 同步记录 UI 还原提示，确保界面再次打开时准确回显频率和免打扰起止点
+  if (scheduleInfo.uiMeta) {
+    writeJsonAtomic(getScheduleUiMetaPath(memoryRoot), {
+      fullSchedule: scheduleString,
+      ...scheduleInfo.uiMeta,
+    });
+  }
+
+  return {
+    sidecarPath,
+    scheduleString,
+    summaryLabel: scheduleInfo.summaryLabel,
+    strategy,
+  };
 }
