@@ -6,6 +6,7 @@
 
 - **开机自动带小抄（`SessionStart` 钩子）**：每次开启新对话，自动把精简版摘要（`memory_summary.md`）注入上下文，并附上当前工作区的专属记忆指针。
 - **下班毫秒级排队（`Stop` 钩子）**：每轮对话结束仅花极短时间登记会话元数据到待整理队列，绝不拖慢聊天，同时自动跳过整理任务本身防止死循环。
+- **内置图形化设置侧边栏（UI Sidecar）**：在 Antigravity 桌面端侧边栏里直接点选夜间免打扰时段（带 24 小时可视化预览），并在线查看与编辑 `memory_summary.md`、`MEMORY.md` 及各项目笔记。
 - **后台两步脱敏整理（定时自动化 + 技能手册）**：
   - **Phase 1**：只扫闲置超过 15 分钟的新对话，自动用正则涂黑密码、API Key、Token 与私钥为 `[REDACTED_SECRET]`，再做二次把关提取有长期价值的经验；
   - **Phase 2**：与旧记忆对账——重复的合并、冲突的以新纠旧、跨项目与单项目严格隔离，并刷新精简摘要。
@@ -96,7 +97,8 @@ node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-aut
 └── state.json            # 已处理会话进度记录
 ```
 
-- **随时手改**：直接用任意编辑器打开 `MEMORY.md` 或 `memory_summary.md` 修改或删除。
+- **图形化设置页（推荐，Antigravity 桌面端）**：直接打开内置侧边栏 `[Memory Anchor](sidecar://memory-anchor/settings_panel/)`，用开关和下拉框调整夜间免打扰时段，或直接编辑记忆文件。
+- **随时手改**：也可以直接用任意编辑器打开 `MEMORY.md` 或 `memory_summary.md` 修改或删除。
 - **口头操作**：对话中直接说“记住：……”或“删掉关于……的记忆”。
 - **立即整理**：对助手说“立刻整理一下最近的记忆”或输入 `/memory-consolidation`。
 - **查看状态**：
