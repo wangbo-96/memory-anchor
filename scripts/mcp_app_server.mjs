@@ -1328,6 +1328,7 @@ function handleSaveSchedule(data) {
     maxSessions: data.maxSessions,
     reuseConversation: data.reuseConversation,
     debounceSeconds: data.debounceSeconds,
+    triggerOnIdle: data.triggerOnIdle,
     triggerOnSwitch: data.triggerOnSwitch,
     autoArchive: data.autoArchive,
     respectQuietHours,
@@ -1462,6 +1463,7 @@ const MCP_TOOLS = [
       properties: {
         triggerMode: { type: "string" },
         debounceSeconds: { type: "number" },
+        triggerOnIdle: { type: "boolean" },
         triggerOnSwitch: { type: "boolean" },
         autoArchive: { type: "boolean" },
         respectQuietHours: { type: "boolean" },
@@ -1555,9 +1557,15 @@ async function executeTool(name, args) {
     const overview = await buildOverviewPayload();
     const st = overview.status;
     const sc = overview.schedule || {};
+    const afterChatTriggerSummary =
+      sc.triggerOnIdle === false
+        ? "切换对话时触发"
+        : sc.triggerOnSwitch === false
+          ? `停手 ${sc.debounceSeconds} 秒`
+          : `停手 ${sc.debounceSeconds} 秒或切对话`;
     const modeSummary =
       sc.triggerMode === "after_chat"
-        ? `每次对话后自动整理（停手 ${sc.debounceSeconds} 秒，模型 ${sc.model || "flash_lite"}）`
+        ? `每次对话后自动整理（${afterChatTriggerSummary}，模型 ${sc.model || "flash_lite"}）`
         : `定时批量（${sc.timeZone} ${sc.cronExpr}）`;
     const summaryText =
       `Memory Anchor v${overview.plugin.version}｜待整理会话：${st.pendingCount}｜` +

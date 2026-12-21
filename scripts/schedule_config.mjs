@@ -22,6 +22,7 @@ export const DEFAULT_MAX_SESSIONS = 10;
 // “每次对话后自动整理”模式的默认参数（均支持用户在界面或 CLI 中自由调整）
 export const DEFAULT_AFTER_CHAT_MODEL = "flash_lite";
 export const DEFAULT_DEBOUNCE_SECONDS = 120;
+export const DEFAULT_TRIGGER_ON_IDLE = true;
 export const DEFAULT_TRIGGER_ON_SWITCH = true;
 export const DEFAULT_AUTO_ARCHIVE = true;
 export const DEFAULT_RESPECT_QUIET_HOURS = false;
@@ -294,10 +295,19 @@ export function normalizeStrategyOptions(rawOptions = {}) {
     throw new Error("对话停手等待时间必须是 15-3600 之间的整数（单位：秒）");
   }
 
+  const triggerOnIdle =
+    rawOptions.triggerOnIdle === undefined
+      ? DEFAULT_TRIGGER_ON_IDLE
+      : Boolean(rawOptions.triggerOnIdle);
+
   const triggerOnSwitch =
     rawOptions.triggerOnSwitch === undefined
       ? DEFAULT_TRIGGER_ON_SWITCH
       : Boolean(rawOptions.triggerOnSwitch);
+
+  if (triggerMode === "after_chat" && !triggerOnIdle && !triggerOnSwitch) {
+    throw new Error("每次对话后模式下，“停手一段时间后整理”和“切换新对话时整理”至少需要开启一项");
+  }
 
   const reuseConversation = Boolean(rawOptions.reuseConversation);
   const autoArchive = reuseConversation
@@ -325,6 +335,7 @@ export function normalizeStrategyOptions(rawOptions = {}) {
     reuseConversation,
     model,
     debounceSeconds,
+    triggerOnIdle,
     triggerOnSwitch,
     autoArchive,
     respectQuietHours,
@@ -542,6 +553,7 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
     maxSessions: DEFAULT_MAX_SESSIONS,
     reuseConversation: false,
     debounceSeconds: DEFAULT_DEBOUNCE_SECONDS,
+    triggerOnIdle: DEFAULT_TRIGGER_ON_IDLE,
     triggerOnSwitch: DEFAULT_TRIGGER_ON_SWITCH,
     autoArchive: DEFAULT_AUTO_ARCHIVE,
     respectQuietHours: DEFAULT_RESPECT_QUIET_HOURS,
@@ -577,6 +589,7 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
     let model = "";
     let debounceSeconds = DEFAULT_DEBOUNCE_SECONDS;
     let maxSessions = DEFAULT_MAX_SESSIONS;
+    let triggerOnIdle = DEFAULT_TRIGGER_ON_IDLE;
     let triggerOnSwitch = DEFAULT_TRIGGER_ON_SWITCH;
     let autoArchive = false;
     let respectQuietHours = false;
@@ -586,7 +599,11 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
 
     for (let i = 0; i < args.length; i += 1) {
       const arg = args[i];
-      if (arg === "--trigger-on-switch") {
+      if (arg === "--trigger-on-idle") {
+        triggerOnIdle = true;
+      } else if (arg === "--no-trigger-on-idle") {
+        triggerOnIdle = false;
+      } else if (arg === "--trigger-on-switch") {
         triggerOnSwitch = true;
       } else if (arg === "--no-trigger-on-switch") {
         triggerOnSwitch = false;
@@ -665,6 +682,7 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
       maxSessions,
       reuseConversation,
       debounceSeconds,
+      triggerOnIdle,
       triggerOnSwitch,
       autoArchive,
       respectQuietHours,
@@ -812,6 +830,10 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
     debounceSeconds: Number.isInteger(savedMeta && savedMeta.debounceSeconds)
       ? savedMeta.debounceSeconds
       : DEFAULT_DEBOUNCE_SECONDS,
+    triggerOnIdle:
+      savedMeta && typeof savedMeta.triggerOnIdle === "boolean"
+        ? savedMeta.triggerOnIdle
+        : DEFAULT_TRIGGER_ON_IDLE,
     triggerOnSwitch:
       savedMeta && typeof savedMeta.triggerOnSwitch === "boolean"
         ? savedMeta.triggerOnSwitch
@@ -881,6 +903,7 @@ export function writeAutomationConfig(
     if (strategy.model) {
       args.push("--model", strategy.model);
     }
+    args.push(strategy.triggerOnIdle ? "--trigger-on-idle" : "--no-trigger-on-idle");
     args.push(strategy.triggerOnSwitch ? "--trigger-on-switch" : "--no-trigger-on-switch");
     if (strategy.reuseConversation) {
       args.push("--reuse-conversation");
@@ -907,14 +930,21 @@ export function writeAutomationConfig(
     }
 
     const debounceLabel = formatDebounceLabel(strategy.debounceSeconds);
-    const switchLabel = strategy.triggerOnSwitch ? "（或切换新对话时立即触发）" : "";
+    let triggerDesc = "";
+    if (strategy.triggerOnIdle && strategy.triggerOnSwitch) {
+      triggerDesc = `停手 ${debounceLabel}（或切换新对话时立即触发）`;
+    } else if (strategy.triggerOnIdle) {
+      triggerDesc = `停手 ${debounceLabel}后触发`;
+    } else {
+      triggerDesc = "切换新对话时立即触发";
+    }
     const cleanupLabel = strategy.reuseConversation
       ? "复用同一整理会话"
       : strategy.autoArchive
         ? "整理完成后自动归档后台会话"
         : "每次新建独立整理会话";
     const modelDesc = strategy.model ? `模型 ${strategy.model}` : "默认模型（flash）";
-    summaryLabel = `每次对话后自动整理：停手 ${debounceLabel}${switchLabel}，${modelDesc}，${cleanupLabel}${quietDesc}`;
+    summaryLabel = `每次对话后自动整理：${triggerDesc}，${modelDesc}，${cleanupLabel}${quietDesc}`;
 
     sidecarConfig = {
       command: "node",
@@ -975,6 +1005,7 @@ export function writeAutomationConfig(
     fullSchedule: scheduleString,
     idleMinutes: strategy.idleMinutes,
     debounceSeconds: strategy.debounceSeconds,
+    triggerOnIdle: strategy.triggerOnIdle,
     triggerOnSwitch: strategy.triggerOnSwitch,
     autoArchive: strategy.autoArchive,
     respectQuietHours: strategy.respectQuietHours,

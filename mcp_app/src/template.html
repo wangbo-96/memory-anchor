@@ -93,7 +93,7 @@
                 <span class="mode-card-title">每次对话后自动整理</span>
                 <span class="mode-tag">轻快实时</span>
               </div>
-              <div class="mode-card-desc">聊完停手一会儿或切到新对话时，后台立刻用轻快模型精准整理刚才那一场。</div>
+              <div class="mode-card-desc">聊完停手一会儿，或切到新对话时自动整理（两项触发条件可在下方自由组合开关）。</div>
             </button>
             <button type="button" class="mode-card active" data-trigger-mode="scheduled">
               <div class="mode-card-top">
@@ -106,9 +106,20 @@
 
           <!-- 模式 A：每次对话后自动整理配置区 -->
           <div id="mode-panel-after-chat" class="sub-section hidden">
-            <div class="field-row">
+            <div class="switch-row">
+              <div>
+                <div class="row-title">聊完停手一段时间后，自动整理本次对话</div>
+                <div class="row-desc">同一场对话持续续聊会自动重置计时；关掉后，聊天中途离开一会儿不会提前触发整理</div>
+              </div>
+              <label class="switch" aria-label="聊完停手一段时间后自动整理">
+                <input type="checkbox" id="switch-trigger-on-idle" checked>
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div id="idle-debounce-controls" class="field-row">
               <label class="field">
-                <span class="field-label">对话停手多久后开始整理</span>
+                <span class="field-label">停手多久后开始整理</span>
                 <select id="select-debounce">
                   <option value="30">停手 30 秒（极速整理）</option>
                   <option value="60">停手 1 分钟（较快整理）</option>
@@ -127,7 +138,7 @@
             <div class="switch-row switch-gap">
               <div>
                 <div class="row-title">新开或切换到其他对话时，立即整理上一场</div>
-                <div class="row-desc">不用傻等停手倒计时，一旦开始聊下一场对话就把上一场送去整理（开启多窗口并行聊天时会自动避开仍在运行中的对话）</div>
+                <div class="row-desc">不用等倒计时，一旦开始聊下一场就把上一场送去整理（开启多窗口并行聊天时会自动避开仍在运行中的对话）</div>
               </div>
               <label class="switch" aria-label="切换新对话时立即整理上一场">
                 <input type="checkbox" id="switch-trigger-on-switch" checked>

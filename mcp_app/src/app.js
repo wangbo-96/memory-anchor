@@ -183,12 +183,15 @@ function updateSessionCleanupOptions(triggerMode) {
 }
 
 function renderAfterChatPreview() {
+  const triggerOnIdle = $("switch-trigger-on-idle").checked;
+  const triggerOnSwitch = $("switch-trigger-on-switch").checked;
+  $("idle-debounce-controls").classList.toggle("hidden", !triggerOnIdle);
+
   const debounceSec = getSelectedDebounceSeconds();
   const debounceText =
     Number.isInteger(debounceSec) && debounceSec >= 15 && debounceSec <= 3600
       ? formatDebounceText(debounceSec)
       : "请填写 15-3600 秒";
-  const triggerOnSwitch = $("switch-trigger-on-switch").checked;
   const respectQuiet = $("switch-respect-quiet").checked;
   $("after-chat-quiet-controls").classList.toggle("hidden", !respectQuiet);
 
@@ -200,15 +203,22 @@ function renderAfterChatPreview() {
       : cleanup === "auto_archive"
         ? "整理完后自动归档隐藏后台会话"
         : "新建独立整理对话并保留";
-  const switchText = triggerOnSwitch ? "（或新开/切换到其他对话时立即）" : "";
   const quietText = respectQuiet
     ? `；${padHour(Number($("after-quiet-start").value))} - ${padHour(
         Number($("after-quiet-end").value)
       )} 夜间暂缓触发`
     : "";
 
-  $("after-chat-preview").textContent =
-    `对话停手满 ${debounceText}${switchText}，自动使用 ${model} 整理本次对话，${cleanupText}${quietText}。`;
+  let triggerPrefix = "";
+  if (triggerOnIdle && triggerOnSwitch) {
+    triggerPrefix = `对话停手满 ${debounceText}（或新开/切换到其他对话时立即），自动使用 ${model} 整理本次对话`;
+  } else if (triggerOnIdle) {
+    triggerPrefix = `对话停手满 ${debounceText}后，自动使用 ${model} 整理本次对话`;
+  } else {
+    triggerPrefix = `新开或切换到其他对话时，立即使用 ${model} 整理上一场对话`;
+  }
+
+  $("after-chat-preview").textContent = `${triggerPrefix}，${cleanupText}${quietText}。`;
 }
 
 function setTriggerModeUi(nextMode, options = {}) {
@@ -457,18 +467,26 @@ function renderLiveStatus(live) {
       const ds = live.daemonStatus || null;
       if (ds) {
         parts.push(`模型：${ds.model || DEFAULT_AFTER_CHAT_MODEL}`);
-        parts.push(`停手等待：${formatDebounceText(ds.debounceSeconds)}`);
+        if (ds.triggerOnIdle !== false) {
+          parts.push(`停手等待：${formatDebounceText(ds.debounceSeconds)}`);
+        } else {
+          parts.push("仅切对话触发");
+        }
         if (ds.activeJobId) {
           parts.push(`正在后台整理（${String(ds.activeJobId).slice(0, 8)}）`);
         } else if (ds.pausedByQuietHours) {
           parts.push("当前处于夜间暂停时段");
         } else if (Array.isArray(ds.waitingSessions) && ds.waitingSessions.length > 0) {
           const first = ds.waitingSessions[0];
-          parts.push(
-            first.running
-              ? `有 ${ds.waitingSessions.length} 场对话正在进行中`
-              : `待整理倒计时 ${ds.waitingSessions.length} 场（约 ${first.remainingSeconds} 秒后触发）`
-          );
+          if (first.running) {
+            parts.push(`有 ${ds.waitingSessions.length} 场对话正在进行中`);
+          } else if (first.waitingForSwitch || first.remainingSeconds == null) {
+            parts.push(`有 ${ds.waitingSessions.length} 场对话待整理（切换新对话时触发）`);
+          } else {
+            parts.push(
+              `待整理倒计时 ${ds.waitingSessions.length} 场（约 ${first.remainingSeconds} 秒后触发）`
+            );
+          }
         } else {
           parts.push("本地零消耗待命中");
         }
@@ -682,6 +700,7 @@ function applyOverviewToUi(overview) {
   minSel.value = minVal;
 
   applyDebounceToUi(sc.debounceSeconds ?? 120);
+  $("switch-trigger-on-idle").checked = sc.triggerOnIdle !== false;
   $("switch-trigger-on-switch").checked = sc.triggerOnSwitch !== false;
   $("switch-respect-quiet").checked = Boolean(sc.respectQuietHours);
 
@@ -781,15 +800,29 @@ async function saveSchedule() {
   const respectQuietHours = $("switch-respect-quiet").checked;
   const quietStart = Number(isAfterChat ? $("after-quiet-start").value : $("quiet-start").value);
   const quietEnd = Number(isAfterChat ? $("after-quiet-end").value : $("quiet-end").value);
-  const debounceSeconds = getSelectedDebounceSeconds();
+  const rawDebounceSeconds = getSelectedDebounceSeconds();
+  const triggerOnIdle = $("switch-trigger-on-idle").checked;
+  const triggerOnSwitch = $("switch-trigger-on-switch").checked;
   const idleMinutes = Number($("input-idle-minutes").value);
   const maxSessions = Number($("input-max-sessions").value);
   const timeZone = $("input-tz").value.trim();
   const cronExpr = $("input-cron").value.trim();
   const model = getSelectedModel();
 
+  const debounceSeconds =
+    Number.isInteger(rawDebounceSeconds) && rawDebounceSeconds >= 15 && rawDebounceSeconds <= 3600
+      ? rawDebounceSeconds
+      : 120;
+
   if (isAfterChat) {
-    if (!Number.isInteger(debounceSeconds) || debounceSeconds < 15 || debounceSeconds > 3600) {
+    if (!triggerOnIdle && !triggerOnSwitch) {
+      showMsg(msg, "暂未保存：“停手自动整理”和“切换对话整理”至少需要开启一项", "warn");
+      return;
+    }
+    if (
+      triggerOnIdle &&
+      (!Number.isInteger(rawDebounceSeconds) || rawDebounceSeconds < 15 || rawDebounceSeconds > 3600)
+    ) {
       showMsg(msg, "暂未保存：对话停手等待时间需为 15-3600 之间的整数（秒）", "warn");
       return;
     }
@@ -838,7 +871,8 @@ async function saveSchedule() {
     const data = await callTool("save_schedule", {
       triggerMode: state.triggerMode,
       debounceSeconds,
-      triggerOnSwitch: $("switch-trigger-on-switch").checked,
+      triggerOnIdle,
+      triggerOnSwitch,
       autoArchive,
       respectQuietHours,
       cadence: state.cadence,
@@ -1361,7 +1395,21 @@ function bindDomEvents() {
   });
   $("input-custom-debounce").addEventListener("blur", flushPendingAutoSave);
 
+  $("switch-trigger-on-idle").addEventListener("change", () => {
+    if (!$("switch-trigger-on-idle").checked && !$("switch-trigger-on-switch").checked) {
+      $("switch-trigger-on-idle").checked = true;
+      showMsg($("schedule-msg"), "“停手自动整理”和“切换对话整理”至少需要开启一项。", "warn");
+      return;
+    }
+    renderAfterChatPreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
   $("switch-trigger-on-switch").addEventListener("change", () => {
+    if (!$("switch-trigger-on-switch").checked && !$("switch-trigger-on-idle").checked) {
+      $("switch-trigger-on-switch").checked = true;
+      showMsg($("schedule-msg"), "“停手自动整理”和“切换对话整理”至少需要开启一项。", "warn");
+      return;
+    }
     renderAfterChatPreview();
     scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
   });

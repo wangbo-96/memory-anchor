@@ -14,6 +14,8 @@
  *
  * 常用选项：
  *   --trigger-mode "after_chat" 设置触发模式（scheduled: 定时批量 / after_chat: 每次对话后自动整理）
+ *   --trigger-on-idle           对话后模式下，开启停手超时自动整理（默认开启）
+ *   --no-trigger-on-idle        对话后模式下，关闭停手超时触发，仅切对话时触发
  *   --debounce-seconds 120      对话后模式下，停手多少秒开始整理（15-3600，默认 120）
  *   --trigger-on-switch         对话后模式下，切到新对话时立刻整理上一场（默认开启）
  *   --no-trigger-on-switch      关闭切对话立即触发，仅按停手等待时间触发
@@ -177,6 +179,12 @@ function mergeScheduleAndStrategy(options, existing) {
         : keepExisting
           ? existing.debounceSeconds
           : undefined,
+    triggerOnIdle:
+      options.triggerOnIdle !== undefined
+        ? options.triggerOnIdle
+        : keepExisting
+          ? existing.triggerOnIdle
+          : undefined,
     triggerOnSwitch:
       options.triggerOnSwitch !== undefined
         ? options.triggerOnSwitch
@@ -328,8 +336,21 @@ function runSelfTest(installedPluginDir) {
       throw new Error(`gate 跳过返回异常: ${gateSkipRes.stdout}`);
     }
 
-    // 校验“每次对话后自动整理”守护：防抖等待 -> 切新对话立即放行 -> 单场精准 prepare/complete
+    // 模拟“每次对话后自动整理”守护：先新开对话 selftest-after-1 -> 结束一轮 -> 停手防抖等待 -> 仅切对话模式不超时 -> 切新对话立即放行
     const daemonPath = path.join(installedPluginDir, "scripts", "consolidation_daemon.mjs");
+    const afterStartInput = JSON.stringify({
+      conversationId: "selftest-after-1",
+      workspacePaths: [installedPluginDir],
+      cwd: installedPluginDir,
+    });
+    const afterStartRes = spawnSync(
+      process.execPath,
+      [path.join(installedPluginDir, "scripts", "session_start_hook.mjs")],
+      { cwd: installedPluginDir, env, input: afterStartInput, encoding: "utf8" }
+    );
+    if (afterStartRes.status !== 0) {
+      throw new Error(`after_chat SessionStart 自检失败: ${afterStartRes.stderr || afterStartRes.stdout}`);
+    }
     const fakeAfterTranscript = path.join(tempRoot, "fake_after_chat.jsonl");
     fs.writeFileSync(fakeAfterTranscript, `${fakeLines.join("\n")}\n`, "utf8");
     const afterStopInput = JSON.stringify({
@@ -362,11 +383,39 @@ function runSelfTest(installedPluginDir) {
       throw new Error(`daemon 防抖返回异常: ${daemonWaitRes.stdout}`);
     }
 
-    // 把上一场活跃时间回调 5 秒，再模拟新开另一场对话触发 SessionStart，验证“切对话立即触发”
+    // 把上一场活跃时间回调 200 秒，先验证关闭“停手触发”时不会按超时触发，再模拟切新对话验证“切对话立即触发”
     const afterPendingFile = path.join(tempRoot, "pending", "selftest-after-1.json");
     const afterPendingMeta = JSON.parse(fs.readFileSync(afterPendingFile, "utf8"));
-    afterPendingMeta.updatedAt = Date.now() / 1000 - 5;
+    afterPendingMeta.updatedAt = Date.now() / 1000 - 200;
     fs.writeFileSync(afterPendingFile, `${JSON.stringify(afterPendingMeta, null, 2)}\n`, "utf8");
+
+    const switchOnlyWaitRes = spawnSync(
+      process.execPath,
+      [
+        daemonPath,
+        "--once",
+        "--dry-run",
+        "--no-trigger-on-idle",
+        "--trigger-on-switch",
+        "--debounce-seconds",
+        "120",
+        "--model",
+        "flash_lite",
+      ],
+      { cwd: installedPluginDir, env, encoding: "utf8" }
+    );
+    if (switchOnlyWaitRes.status !== 0) {
+      throw new Error(`daemon 仅切对话模式等待自检失败: ${switchOnlyWaitRes.stderr || switchOnlyWaitRes.stdout}`);
+    }
+    const switchOnlyWaitJson = JSON.parse(switchOnlyWaitRes.stdout);
+    if (
+      switchOnlyWaitJson.action !== "wait" ||
+      !Array.isArray(switchOnlyWaitJson.waitingSessions) ||
+      !switchOnlyWaitJson.waitingSessions[0] ||
+      !switchOnlyWaitJson.waitingSessions[0].waitingForSwitch
+    ) {
+      throw new Error(`daemon 仅切对话模式误按超时触发: ${switchOnlyWaitRes.stdout}`);
+    }
 
     const switchStartInput = JSON.stringify({
       conversationId: "selftest-after-2",
@@ -388,6 +437,7 @@ function runSelfTest(installedPluginDir) {
         daemonPath,
         "--once",
         "--dry-run",
+        "--no-trigger-on-idle",
         "--debounce-seconds",
         "120",
         "--trigger-on-switch",
@@ -526,6 +576,7 @@ function parseDeployArgs(argv) {
   const options = {
     triggerMode: "",
     debounceSeconds: undefined,
+    triggerOnIdle: undefined,
     triggerOnSwitch: undefined,
     autoArchive: undefined,
     respectQuietHours: undefined,
@@ -559,6 +610,10 @@ function parseDeployArgs(argv) {
       options.reuseConversation = true;
     } else if (arg === "--no-reuse-conversation") {
       options.reuseConversation = false;
+    } else if (arg === "--trigger-on-idle") {
+      options.triggerOnIdle = true;
+    } else if (arg === "--no-trigger-on-idle") {
+      options.triggerOnIdle = false;
     } else if (arg === "--trigger-on-switch") {
       options.triggerOnSwitch = true;
     } else if (arg === "--no-trigger-on-switch") {

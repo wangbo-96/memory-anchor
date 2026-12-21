@@ -14,6 +14,8 @@
  *   --debounce-seconds <N>   停手多少秒后自动整理（15-3600，默认 120）
  *   --model <name>           指定整理模型档位或模型 ID（默认 flash_lite）
  *   --max-sessions <N>       单次最多合并整理多少场已就绪会话（默认 10）
+ *   --trigger-on-idle        开启停手超时自动整理（默认开启）
+ *   --no-trigger-on-idle     关闭停手超时触发，仅按切换对话触发
  *   --trigger-on-switch      切到新对话时立即整理上一场（默认开启）
  *   --no-trigger-on-switch   关闭切对话立即触发，仅按停手等待时间触发
  *   --auto-archive           整理完成后自动归档后台整理会话（默认开启；与复用模式互斥）
@@ -50,6 +52,7 @@ import {
   DEFAULT_AUTO_ARCHIVE,
   DEFAULT_DEBOUNCE_SECONDS,
   DEFAULT_MAX_SESSIONS,
+  DEFAULT_TRIGGER_ON_IDLE,
   DEFAULT_TRIGGER_ON_SWITCH,
   detectLocalTimezone,
   formatDebounceLabel,
@@ -132,6 +135,7 @@ function parseDaemonArgs(argv) {
     debounceSeconds: DEFAULT_DEBOUNCE_SECONDS,
     maxSessions: DEFAULT_MAX_SESSIONS,
     model: DEFAULT_AFTER_CHAT_MODEL,
+    triggerOnIdle: DEFAULT_TRIGGER_ON_IDLE,
     triggerOnSwitch: DEFAULT_TRIGGER_ON_SWITCH,
     autoArchive: DEFAULT_AUTO_ARCHIVE,
     reuseConversation: false,
@@ -143,7 +147,11 @@ function parseDaemonArgs(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--trigger-on-switch") {
+    if (arg === "--trigger-on-idle") {
+      raw.triggerOnIdle = true;
+    } else if (arg === "--no-trigger-on-idle") {
+      raw.triggerOnIdle = false;
+    } else if (arg === "--trigger-on-switch") {
       raw.triggerOnSwitch = true;
     } else if (arg === "--no-trigger-on-switch") {
       raw.triggerOnSwitch = false;
@@ -261,6 +269,7 @@ async function runDaemon() {
       mode: "after_chat",
       model: config.model,
       debounceSeconds: config.debounceSeconds,
+      triggerOnIdle: config.triggerOnIdle,
       triggerOnSwitch: config.triggerOnSwitch,
       autoArchive: config.autoArchive,
       reuseConversation: config.reuseConversation,
@@ -431,7 +440,7 @@ async function runDaemon() {
       const elapsedSec = Math.max(0, Math.floor(nowSec - candidate.updatedAt));
       let triggerReason = "";
 
-      if (elapsedSec >= config.debounceSeconds) {
+      if (config.triggerOnIdle && elapsedSec >= config.debounceSeconds) {
         triggerReason = `停手已满 ${debounceLabel}`;
       } else if (config.triggerOnSwitch) {
         const switchedToOtherPending =
@@ -452,7 +461,10 @@ async function runDaemon() {
       if (!triggerReason) {
         waitingSessions.push({
           conversationId: convId,
-          remainingSeconds: Math.max(1, config.debounceSeconds - elapsedSec),
+          remainingSeconds: config.triggerOnIdle
+            ? Math.max(1, config.debounceSeconds - elapsedSec)
+            : null,
+          waitingForSwitch: !config.triggerOnIdle,
         });
         continue;
       }
@@ -464,7 +476,8 @@ async function runDaemon() {
         if (runState === "RUN_STATE_RUNNING") {
           waitingSessions.push({
             conversationId: convId,
-            remainingSeconds: config.debounceSeconds,
+            remainingSeconds: config.triggerOnIdle ? config.debounceSeconds : null,
+            waitingForSwitch: !config.triggerOnIdle,
             running: true,
           });
           continue;
@@ -612,6 +625,7 @@ async function runDaemon() {
     return;
   }
 
+  const idleDesc = config.triggerOnIdle ? `开启（${debounceLabel}）` : "关闭";
   const switchDesc = config.triggerOnSwitch ? "开启" : "关闭";
   const cleanupDesc = config.reuseConversation
     ? "复用同一整理会话"
@@ -620,7 +634,7 @@ async function runDaemon() {
       : "新建并保留";
   const quietDesc = config.quietWindow ? `，夜间暂停=${config.quietHoursText}` : "";
   logInfo(
-    `对话后自动整理守护已启动：模型=${modelLabel}，停手等待=${debounceLabel}，切对话立即整理=${switchDesc}，后台会话=${cleanupDesc}${quietDesc}`
+    `对话后自动整理守护已启动：模型=${modelLabel}，停手触发=${idleDesc}，切对话立即整理=${switchDesc}，后台会话=${cleanupDesc}${quietDesc}`
   );
   persistStatus({ waitingSessions: [] });
 
