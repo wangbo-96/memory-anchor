@@ -3,7 +3,7 @@
  */
 (() => {
   const $ = (id) => document.getElementById(id);
-  const PRESET_MODELS = new Set(["", "flash_lite", "flash", "pro"]);
+  const DEFAULT_TIER_VALUES = new Set(["", "flash_lite", "flash", "pro"]);
 
   function apiFetch(url, options) {
     const fn =
@@ -43,6 +43,10 @@
     dirty: false,
     reloadTimer: null,
     rawCache: new Map(),
+    knownModelValues: new Set(DEFAULT_TIER_VALUES),
+    modelsLoaded: false,
+    savedModel: "",
+    modelTouched: false,
   };
 
   function pad2(num) {
@@ -312,17 +316,41 @@
     sub.textContent = live.lastError || "正在初始化调度器...";
   }
 
+  function removeTempModelOptions() {
+    const select = $("select-model");
+    for (const opt of Array.from(select.querySelectorAll('option[data-temp="1"]'))) {
+      opt.remove();
+    }
+  }
+
   function applyModelToUi(modelValue) {
     const val = String(modelValue || "").trim();
-    if (PRESET_MODELS.has(val)) {
-      $("select-model").value = val;
+    const select = $("select-model");
+    removeTempModelOptions();
+
+    if (state.knownModelValues.has(val)) {
+      select.value = val;
       $("custom-model-field").classList.add("hidden");
       $("input-custom-model").value = "";
-    } else {
-      $("select-model").value = "__custom__";
-      $("custom-model-field").classList.remove("hidden");
-      $("input-custom-model").value = val;
+      return;
     }
+
+    // 模型列表仍在后台加载时，先用临时项占住已保存的具体模型 ID，避免自定义输入框闪现后又收起
+    if (!state.modelsLoaded && val) {
+      const tempOpt = document.createElement("option");
+      tempOpt.value = val;
+      tempOpt.dataset.temp = "1";
+      tempOpt.textContent = `${val}（读取账号模型列表中...）`;
+      select.insertBefore(tempOpt, select.firstChild);
+      select.value = val;
+      $("custom-model-field").classList.add("hidden");
+      $("input-custom-model").value = "";
+      return;
+    }
+
+    select.value = "__custom__";
+    $("custom-model-field").classList.remove("hidden");
+    $("input-custom-model").value = val;
   }
 
   function getSelectedModel() {
@@ -331,6 +359,107 @@
       return $("input-custom-model").value.trim();
     }
     return selected;
+  }
+
+  function renderModelSelectOptions(modelsPayload, preferredModel) {
+    const select = $("select-model");
+    const known = new Set();
+    select.innerHTML = "";
+
+    // 1. 顶部自动档位分组（跨账号兜底通用）
+    const tierGroup = document.createElement("optgroup");
+    tierGroup.label = "自动档位（由 Antigravity 后台分配）";
+    const tiers =
+      Array.isArray(modelsPayload.tiers) && modelsPayload.tiers.length > 0
+        ? modelsPayload.tiers
+        : [
+            { id: "", label: "系统默认（自动分配 flash 均衡档）" },
+            { id: "flash_lite", label: "自动轻快档（flash_lite，最省额度）" },
+            { id: "flash", label: "自动均衡档（flash，速度与质量均衡）" },
+            { id: "pro", label: "自动强力档（pro，更细致、耗额较高）" },
+          ];
+    for (const tier of tiers) {
+      const id = String(tier.id ?? "");
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = String(tier.label || id);
+      tierGroup.appendChild(opt);
+      known.add(id);
+    }
+    select.appendChild(tierGroup);
+
+    // 2. 当前账号可用具体模型（按系列分组）
+    const groupMap = new Map();
+    const models = Array.isArray(modelsPayload.models) ? modelsPayload.models : [];
+    for (const item of models) {
+      const id = String(item.id || "").trim();
+      if (!id) {
+        continue;
+      }
+      const groupName = String(item.group || "当前账号可用模型");
+      if (!groupMap.has(groupName)) {
+        const grp = document.createElement("optgroup");
+        grp.label = groupName;
+        groupMap.set(groupName, grp);
+        select.appendChild(grp);
+      }
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = String(item.label || id);
+      groupMap.get(groupName).appendChild(opt);
+      known.add(id);
+    }
+
+    // 3. 底部手动自定义模型 ID 入口
+    const otherGroup = document.createElement("optgroup");
+    otherGroup.label = "其他";
+    const customOpt = document.createElement("option");
+    customOpt.value = "__custom__";
+    customOpt.textContent = "手动输入自定义模型 ID...";
+    otherGroup.appendChild(customOpt);
+    select.appendChild(otherGroup);
+
+    state.knownModelValues = known;
+    state.modelsLoaded = true;
+    applyModelToUi(preferredModel);
+  }
+
+  async function loadAvailableModels(forceRefresh = false) {
+    const hint = $("model-source-hint");
+    const refreshBtn = $("btn-refresh-models");
+    const currentChoice = state.modelTouched ? getSelectedModel() : state.savedModel;
+
+    refreshBtn.disabled = true;
+    if (forceRefresh) {
+      hint.textContent = "正在重新拉取当前账号可用模型...";
+    }
+
+    try {
+      const url = forceRefresh ? "/api/models?refresh=1" : "/api/models";
+      const res = await apiFetch(url, { method: "GET" });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `拉取失败 (${res.status})`);
+      }
+      const keepEmptyCustom =
+        state.modelTouched &&
+        $("select-model").value === "__custom__" &&
+        !$("input-custom-model").value.trim();
+      const targetModel = state.modelTouched ? getSelectedModel() : state.savedModel || currentChoice;
+      renderModelSelectOptions(data, targetModel);
+      if (keepEmptyCustom) {
+        $("select-model").value = "__custom__";
+        $("custom-model-field").classList.remove("hidden");
+      }
+      hint.textContent = data.note || "模型列表已更新";
+    } catch (error) {
+      state.modelsLoaded = true;
+      const targetModel = state.modelTouched ? getSelectedModel() : state.savedModel;
+      applyModelToUi(targetModel);
+      hint.textContent = `暂无法读取账号模型列表（${error.message}），仍可使用自动档位或自定义模型 ID`;
+    } finally {
+      refreshBtn.disabled = false;
+    }
   }
 
   function applyOverviewToUi(overview) {
@@ -364,7 +493,9 @@
     }
     minSel.value = minVal;
 
-    applyModelToUi(sc.model || "");
+    state.savedModel = String(sc.model || "").trim();
+    state.modelTouched = false;
+    applyModelToUi(state.savedModel);
     $("input-idle-minutes").value = String(sc.idleMinutes ?? 15);
     $("input-max-sessions").value = String(sc.maxSessions ?? 10);
     $("select-reuse").value = sc.reuseConversation ? "true" : "false";
@@ -458,6 +589,8 @@
         throw new Error(data.error || `保存失败 (${res.status})`);
       }
       $("input-cron").value = data.schedule.cronExpr;
+      state.savedModel = String(data.schedule.model || "").trim();
+      state.modelTouched = false;
       renderSchedulePreview();
       showMsg(msg, "已保存！后台调度器约 10 秒内自动热重载，状态条即将自动刷新。", "ok");
 
@@ -885,8 +1018,13 @@
   $("input-cron").addEventListener("input", renderSchedulePreview);
 
   $("select-model").addEventListener("change", () => {
+    state.modelTouched = true;
     $("custom-model-field").classList.toggle("hidden", $("select-model").value !== "__custom__");
   });
+  $("input-custom-model").addEventListener("input", () => {
+    state.modelTouched = true;
+  });
+  $("btn-refresh-models").addEventListener("click", () => loadAvailableModels(true));
 
   async function checkForUpdate() {
     const btn = $("btn-check-update");
@@ -1002,4 +1140,5 @@
   });
 
   loadOverview(true);
+  loadAvailableModels(false);
 })();

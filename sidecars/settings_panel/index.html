@@ -176,17 +176,25 @@
             <label class="field">
               <span class="field-label">整理使用的模型</span>
               <select id="select-model">
-                <option value="">系统默认（flash 均衡档）</option>
-                <option value="flash_lite">flash_lite（最省额度、最轻快）</option>
-                <option value="flash">flash（速度与整理质量均衡）</option>
-                <option value="pro">pro（更细致，消耗额度较高）</option>
-                <option value="__custom__">自定义模型名...</option>
+                <optgroup label="自动档位（由 Antigravity 后台分配）">
+                  <option value="">系统默认（自动分配 flash 均衡档）</option>
+                  <option value="flash_lite">自动轻快档（flash_lite，最省额度）</option>
+                  <option value="flash">自动均衡档（flash，速度与质量均衡）</option>
+                  <option value="pro">自动强力档（pro，更细致、耗额较高）</option>
+                </optgroup>
+                <optgroup label="其他">
+                  <option value="__custom__">手动输入自定义模型 ID...</option>
+                </optgroup>
               </select>
             </label>
             <label class="field hidden" id="custom-model-field">
               <span class="field-label">自定义模型 ID</span>
-              <input type="text" id="input-custom-model" placeholder="例如 gemini-3.8-flash-high">
+              <input type="text" id="input-custom-model" placeholder="例如 gemini-helium-medium">
             </label>
+          </div>
+          <div class="model-hint-row">
+            <span id="model-source-hint" class="field-hint">正在读取当前账号可用模型...</span>
+            <button type="button" id="btn-refresh-models" class="link-btn">重新拉取</button>
           </div>
 
           <div class="field-row">

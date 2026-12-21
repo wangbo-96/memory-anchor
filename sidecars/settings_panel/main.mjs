@@ -11,9 +11,10 @@
  * 7. POST /api/apply-update  ：从受信任的远程仓库拉取最新版并执行无损升级（保留记忆与自定义设置）。
  * 8. GET  /api/history       ：返回按批次分组的历次整理记录（合并 history.jsonl 与旧 state.json 回填）。
  * 9. GET  /api/raw-memory    ：按严格白名单读取 raw_memories/*.md 提炼笔记原文。
+ * 10. GET /api/models        ：异步调用 agy models 拉取当前账号真实可用模型列表（带缓存与兜底列表）。
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -38,6 +39,302 @@ const PLUGIN_ROOT = path.resolve(__dirname, "..", "..");
 
 // 单文件编辑大小上限（512 KB），防止误粘贴超大文本
 const MAX_EDIT_BYTES = 512 * 1024;
+
+// 自动档位选项（Antigravity 官方 agentapi 通用档位别名，跨账号始终有效）
+const AUTO_TIER_MODELS = [
+  { id: "", label: "系统默认（自动分配 flash 均衡档）" },
+  { id: "flash_lite", label: "自动轻快档（flash_lite，最省额度）" },
+  { id: "flash", label: "自动均衡档（flash，速度与质量均衡）" },
+  { id: "pro", label: "自动强力档（pro，更细致、耗额较高）" },
+];
+
+// 当本机未安装 agy CLI 或离线无法拉取时使用的内置常用模型兜底列表
+const FALLBACK_ACCOUNT_MODELS = [
+  { id: "gemini-helium-low", label: "Gemini Helium (Low)" },
+  { id: "gemini-helium-medium", label: "Gemini Helium (Medium)" },
+  { id: "gemini-helium-high", label: "Gemini Helium (High)" },
+  { id: "gemini-4-hydrogen-low", label: "Gemini Hydrogen (Low)" },
+  { id: "gemini-4-hydrogen-medium", label: "Gemini Hydrogen (Medium)" },
+  { id: "gemini-4-hydrogen-high", label: "Gemini Hydrogen (High)" },
+  { id: "gemini-4-carbon-low", label: "Gemini Carbon (Low)" },
+  { id: "gemini-4-carbon-medium", label: "Gemini Carbon (Medium)" },
+  { id: "gemini-4-carbon-high", label: "Gemini Carbon (High)" },
+  { id: "gemini-4-neon-low", label: "Gemini Neon (Low)" },
+  { id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" },
+  { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
+  { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+  { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+  { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
+  { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
+];
+
+// 模型分组展示顺序：优先把适合记忆整理的快/省额度模型放在前面
+const MODEL_GROUP_ORDER = [
+  "Gemini Helium（快且省额度，推荐整理）",
+  "Gemini Hydrogen（轻量快速）",
+  "Gemini Carbon（均衡推理）",
+  "Gemini Neon（旗舰深度推理）",
+  "Orchestrator（规划 + 执行组合）",
+  "Claude",
+  "Gemini 其他",
+  "其他可用模型",
+];
+
+// 实时模型列表缓存时长：拉取成功缓存 5 分钟，兜底结果缓存 60 秒
+const LIVE_MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
+const FALLBACK_MODELS_CACHE_TTL_MS = 60 * 1000;
+let modelsCache = null;
+let inflightModelsPromise = null;
+
+/**
+ * 根据模型 ID 与展示名划分友好分组，方便在下拉框里按系列浏览。
+ */
+function classifyModelGroup(modelId, label) {
+  const idLower = String(modelId || "").toLowerCase();
+  const labelLower = String(label || "").toLowerCase();
+
+  if (idLower.includes("orchestrator") || labelLower.startsWith("orchestrator")) {
+    return "Orchestrator（规划 + 执行组合）";
+  }
+  if (idLower.includes("helium") || labelLower.startsWith("gemini helium")) {
+    return "Gemini Helium（快且省额度，推荐整理）";
+  }
+  if (idLower.includes("hydrogen") || labelLower.startsWith("gemini hydrogen")) {
+    return "Gemini Hydrogen（轻量快速）";
+  }
+  if (idLower.includes("carbon") || labelLower.startsWith("gemini carbon")) {
+    return "Gemini Carbon（均衡推理）";
+  }
+  if (idLower.includes("neon") || labelLower.startsWith("gemini neon")) {
+    return "Gemini Neon（旗舰深度推理）";
+  }
+  if (idLower.startsWith("claude") || labelLower.startsWith("claude")) {
+    return "Claude";
+  }
+  if (idLower.startsWith("gemini") || labelLower.startsWith("gemini")) {
+    return "Gemini 其他";
+  }
+  return "其他可用模型";
+}
+
+/**
+ * 给同一系列内的思考档位排序（Low -> Medium -> High -> XHigh），让下拉列表更有规律。
+ */
+function getEffortSortRank(modelId, label) {
+  const text = `${modelId} ${label}`.toLowerCase();
+  if (/(^|[-(\s])low($|[)\s])/.test(text)) {
+    return 1;
+  }
+  if (/(^|[-(\s])medium($|[)\s])/.test(text)) {
+    return 2;
+  }
+  if (/(^|[-(\s])high($|[)\s])/.test(text)) {
+    return 3;
+  }
+  if (/(^|[-(\s])(xhigh|extra)($|[)\s])/.test(text)) {
+    return 4;
+  }
+  return 5;
+}
+
+/**
+ * 为模型条目补充 group 并按系列与档位顺序整理。
+ */
+function organizeModelItems(rawItems) {
+  const seen = new Set();
+  const normalized = [];
+
+  for (let i = 0; i < rawItems.length; i += 1) {
+    const item = rawItems[i];
+    const id = String((item && item.id) || "").trim();
+    if (!id || seen.has(id) || !/^[A-Za-z0-9._\-:]+$/.test(id)) {
+      continue;
+    }
+    seen.add(id);
+    const label = String((item && item.label) || id).trim() || id;
+    const group = classifyModelGroup(id, label);
+    normalized.push({
+      id,
+      label,
+      group,
+      originalIndex: i,
+    });
+  }
+
+  normalized.sort((a, b) => {
+    const groupA = MODEL_GROUP_ORDER.indexOf(a.group);
+    const groupB = MODEL_GROUP_ORDER.indexOf(b.group);
+    const rankA = groupA === -1 ? MODEL_GROUP_ORDER.length : groupA;
+    const rankB = groupB === -1 ? MODEL_GROUP_ORDER.length : groupB;
+    if (rankA !== rankB) {
+      return rankA - rankB;
+    }
+    // Claude 系列按 Sonnet / Opus 子系列分组后再按档位排序
+    const baseA = a.label.replace(/\s*\([^)]*\)\s*$/, "");
+    const baseB = b.label.replace(/\s*\([^)]*\)\s*$/, "");
+    if (baseA !== baseB) {
+      return a.originalIndex - b.originalIndex;
+    }
+    const effortA = getEffortSortRank(a.id, a.label);
+    const effortB = getEffortSortRank(b.id, b.label);
+    if (effortA !== effortB) {
+      return effortA - effortB;
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+
+  return normalized.map(({ id, label, group }) => ({ id, label, group }));
+}
+
+/**
+ * 解析 `agy models` 标准输出（每行格式：`model-id\tDisplay Name`）。
+ */
+function parseAgyModelsOutput(stdoutText) {
+  const items = [];
+  for (const rawLine of String(stdoutText || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const tabIndex = line.indexOf("\t");
+    let id = "";
+    let label = "";
+    if (tabIndex !== -1) {
+      id = line.slice(0, tabIndex).trim();
+      label = line.slice(tabIndex + 1).trim();
+    } else {
+      const parts = line.split(/\s{2,}/);
+      if (parts.length < 2) {
+        continue;
+      }
+      id = parts[0].trim();
+      label = parts.slice(1).join(" ").trim();
+    }
+    if (!id || !/^[A-Za-z0-9._\-:]+$/.test(id)) {
+      continue;
+    }
+    items.push({ id, label: label || id });
+  }
+  return organizeModelItems(items);
+}
+
+/**
+ * 跨平台定位 agy CLI 可执行文件路径（优先使用常见安装目录，未命中时退回 PATH 查找）。
+ */
+function findAgyExecutable() {
+  const override = (process.env.MEMORY_ANCHOR_AGY_BIN || "").trim();
+  if (override) {
+    return override;
+  }
+
+  const candidates = [];
+  if (process.platform === "win32") {
+    const localAppData =
+      (process.env.LOCALAPPDATA || "").trim() || path.join(os.homedir(), "AppData", "Local");
+    candidates.push(path.join(localAppData, "agy", "bin", "agy.exe"));
+    candidates.push(path.join(os.homedir(), ".local", "bin", "agy.exe"));
+  } else {
+    candidates.push(path.join(os.homedir(), ".local", "bin", "agy"));
+    candidates.push(path.join(os.homedir(), ".agy", "bin", "agy"));
+    candidates.push("/opt/homebrew/bin/agy");
+    candidates.push("/usr/local/bin/agy");
+  }
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return "agy";
+}
+
+/**
+ * 异步执行 `agy models`，不阻塞侧边栏 HTTP 服务主线程。
+ */
+function runAgyModelsAsync(agyBin) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      agyBin,
+      ["models"],
+      {
+        env: process.env,
+        timeout: 12000,
+        maxBuffer: 512 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(String(stdout || ""));
+      }
+    );
+  });
+}
+
+/**
+ * 拉取当前账号真实可用的 Antigravity 模型列表（带内存缓存与并发去重）。
+ */
+async function fetchAvailableModels(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && modelsCache && now < modelsCache.expiresAt) {
+    return {
+      ...modelsCache.payload,
+      cached: true,
+    };
+  }
+
+  if (inflightModelsPromise) {
+    return inflightModelsPromise;
+  }
+
+  inflightModelsPromise = (async () => {
+    const agyBin = findAgyExecutable();
+    try {
+      const stdout = await runAgyModelsAsync(agyBin);
+      const parsed = parseAgyModelsOutput(stdout);
+      if (parsed.length > 0) {
+        const payload = {
+          ok: true,
+          source: "live",
+          cached: false,
+          tiers: AUTO_TIER_MODELS,
+          models: parsed,
+          note: `已实时同步当前账号 ${parsed.length} 个可用模型`,
+        };
+        modelsCache = {
+          payload,
+          expiresAt: Date.now() + LIVE_MODELS_CACHE_TTL_MS,
+        };
+        return payload;
+      }
+    } catch {
+      // 未安装 agy CLI、超时或离线时静默回退到内置常用模型列表
+    }
+
+    const fallbackModels = organizeModelItems(FALLBACK_ACCOUNT_MODELS);
+    const payload = {
+      ok: true,
+      source: "fallback",
+      cached: false,
+      tiers: AUTO_TIER_MODELS,
+      models: fallbackModels,
+      note: "未检测到 agy CLI 或暂无法拉取实时列表，已展示常用模型预设（账号不支持时会自动回退到 flash 档）",
+    };
+    modelsCache = {
+      payload,
+      expiresAt: Date.now() + FALLBACK_MODELS_CACHE_TTL_MS,
+    };
+    return payload;
+  })();
+
+  try {
+    return await inflightModelsPromise;
+  } finally {
+    inflightModelsPromise = null;
+  }
+}
 
 function getConfigDir() {
   const custom = (process.env.ANTIGRAVITY_CONFIG_DIR || "").trim();
@@ -857,6 +1154,11 @@ app.api(
 
 app.api("/api/overview", () => buildOverviewPayload(), "GET");
 app.api("/api/live-status", () => fetchLiveAutomationStatus(), "GET");
+app.api(
+  "/api/models",
+  (data) => fetchAvailableModels(data.refresh === "1" || data.refresh === "true"),
+  "GET"
+);
 app.api("/api/check-update", () => checkForUpdate(), "GET");
 app.api("/api/history", () => buildConsolidationHistory(getMemoryRoot()), "GET");
 
