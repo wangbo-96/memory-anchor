@@ -35,6 +35,7 @@
 
       <nav class="tabs" role="tablist" aria-label="功能分区">
         <button type="button" role="tab" class="tab active" data-tab="schedule" aria-selected="true">定时与策略</button>
+        <button type="button" role="tab" class="tab" data-tab="history" aria-selected="false">整理记录</button>
         <button type="button" role="tab" class="tab" data-tab="memories" aria-selected="false">记忆文件</button>
       </nav>
     </header>
@@ -221,7 +222,16 @@
         </div>
       </section>
 
-      <!-- 2. 记忆文件查看与编辑 -->
+      <!-- 2. 历次整理记录 -->
+      <section id="panel-history" class="panel" role="tabpanel">
+        <div class="history-head">
+          <span id="history-summary" class="muted">正在加载历次整理记录...</span>
+          <span class="muted">最多保留最近 100 批 · 点文件标签可直达编辑</span>
+        </div>
+        <div id="history-list" class="history-list"></div>
+      </section>
+
+      <!-- 3. 记忆文件查看与编辑 -->
       <section id="panel-memories" class="panel" role="tabpanel">
         <div class="card editor-card">
           <div class="editor-toolbar">

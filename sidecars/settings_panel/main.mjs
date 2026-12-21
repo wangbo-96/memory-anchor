@@ -9,6 +9,8 @@
  * 5. POST /api/memory-file   ：按严格白名单原子保存用户编辑后的记忆文件。
  * 6. GET  /api/check-update  ：检查 GitHub 远程仓库最新版本并与本地 plugin.json 对比。
  * 7. POST /api/apply-update  ：从受信任的远程仓库拉取最新版并执行无损升级（保留记忆与自定义设置）。
+ * 8. GET  /api/history       ：返回按批次分组的历次整理记录（合并 history.jsonl 与旧 state.json 回填）。
+ * 9. GET  /api/raw-memory    ：按严格白名单读取 raw_memories/*.md 提炼笔记原文。
  */
 
 import { spawnSync } from "node:child_process";
@@ -546,6 +548,215 @@ function resolveEditableMemoryPath(memoryRoot, rawKey) {
   return { key, filePath: normalizedTarget };
 }
 
+function resolveRawMemoryPath(memoryRoot, rawFileName) {
+  const name = String(rawFileName || "").trim();
+  if (
+    !name ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    name.includes("..") ||
+    !name.endsWith(".md") ||
+    hasIgnoredPathSegment(name)
+  ) {
+    throw new Error("非法的原始提炼笔记文件名");
+  }
+
+  const rawRoot = path.resolve(memoryRoot, "raw_memories");
+  const targetPath = path.resolve(rawRoot, name);
+  if (!targetPath.startsWith(rawRoot + path.sep)) {
+    throw new Error("目标路径越界，已拒绝访问");
+  }
+  return { file: name, filePath: targetPath };
+}
+
+/**
+ * 判断可编辑记忆文件 key（memory_summary.md / MEMORY.md / projects/*.md）当前是否存在。
+ */
+function memoryFileKeyExists(memoryRoot, key) {
+  try {
+    const resolved = resolveEditableMemoryPath(memoryRoot, key);
+    return fs.existsSync(resolved.filePath);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 构建按批次倒序排列的历次整理记录（最多 100 批）：
+ * 1. 优先读取 history.jsonl 中的结构化批次记录；
+ * 2. 自动把 state.json.processed 中尚未进入 history.jsonl 的历史会话按时间聚类回填（3 分钟内归为同批），
+ *    并关联 raw_memories/*.md，保证升级后立刻能看到过往整理记录。
+ */
+function buildConsolidationHistory(memoryRoot) {
+  ensureMemoryVaultInitialized(memoryRoot);
+
+  const historyPath = path.join(memoryRoot, "history.jsonl");
+  const rawDir = path.join(memoryRoot, "raw_memories");
+  const rawFiles = listFilesByExt(rawDir, ".md");
+
+  const batches = [];
+  const recordedKeys = new Set();
+
+  if (fs.existsSync(historyPath)) {
+    try {
+      const content = fs.readFileSync(historyPath, "utf8");
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          continue;
+        }
+        try {
+          const item = JSON.parse(trimmed);
+          if (!item || typeof item !== "object" || !item.completedAt) {
+            continue;
+          }
+          const sessions = Array.isArray(item.sessions) ? item.sessions : [];
+          for (const s of sessions) {
+            if (s && s.conversationId) {
+              recordedKeys.add(`${s.conversationId}|${item.completedAt}`);
+              recordedKeys.add(String(s.conversationId));
+            }
+          }
+          const updatedFiles = Array.isArray(item.updatedFiles) ? item.updatedFiles : [];
+          batches.push({
+            batchId: String(item.batchId || item.completedAt),
+            completedAt: String(item.completedAt),
+            trigger: String(item.trigger || "scheduled"),
+            sessionCount: Number(item.sessionCount || sessions.length),
+            extractedCount: Number(
+              item.extractedCount !== undefined
+                ? item.extractedCount
+                : sessions.filter((s) => s && s.rawMemoryFile).length
+            ),
+            updatedFiles: updatedFiles.map((key) => ({
+              key: String(key),
+              exists: memoryFileKeyExists(memoryRoot, key),
+            })),
+            sessions: sessions.map((s) => ({
+              conversationId: String(s.conversationId || ""),
+              projectSlug: String(s.projectSlug || ""),
+              workspacePath: String(s.workspacePath || ""),
+              rawMemoryFile: String(s.rawMemoryFile || ""),
+              rawExists: Boolean(s.rawMemoryFile && rawFiles.includes(String(s.rawMemoryFile))),
+              extracted: Boolean(s.extracted || s.rawMemoryFile),
+            })),
+          });
+        } catch {
+          // 跳过格式损坏的单行
+        }
+      }
+    } catch {
+      // 忽略读取异常
+    }
+  }
+
+  // 从 state.json 回填升级前已处理但未写入 history.jsonl 的历史批次
+  const statePath = path.join(memoryRoot, "state.json");
+  if (fs.existsSync(statePath)) {
+    try {
+      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      const processed = state && typeof state.processed === "object" ? state.processed : {};
+      const legacySessions = [];
+
+      for (const [convId, meta] of Object.entries(processed)) {
+        if (!meta || typeof meta !== "object" || !meta.processedAt) {
+          continue;
+        }
+        const processedAt = String(meta.processedAt);
+        if (recordedKeys.has(`${convId}|${processedAt}`) || recordedKeys.has(convId)) {
+          continue;
+        }
+        const shortId = convId.slice(0, 8).toLowerCase();
+        const matchedRaw =
+          (meta.rawMemoryFile && rawFiles.includes(meta.rawMemoryFile) ? meta.rawMemoryFile : "") ||
+          rawFiles.find((name) => name.toLowerCase().includes(shortId)) ||
+          "";
+
+        legacySessions.push({
+          conversationId: convId,
+          processedAt,
+          processedMs: Date.parse(processedAt) || 0,
+          projectSlug: String(meta.projectSlug || ""),
+          workspacePath: String(meta.workspacePath || ""),
+          rawMemoryFile: matchedRaw,
+          rawExists: Boolean(matchedRaw),
+          extracted: Boolean(matchedRaw),
+        });
+      }
+
+      legacySessions.sort((a, b) => a.processedMs - b.processedMs);
+
+      // 按 3 分钟时间窗口聚类为同一历史整理批次
+      const CLUSTER_WINDOW_MS = 3 * 60 * 1000;
+      const groups = [];
+      for (const session of legacySessions) {
+        const lastGroup = groups[groups.length - 1];
+        if (!lastGroup || Math.abs(session.processedMs - lastGroup.endMs) > CLUSTER_WINDOW_MS) {
+          groups.push({
+            endMs: session.processedMs,
+            completedAt: session.processedAt,
+            sessions: [session],
+          });
+        } else {
+          lastGroup.sessions.push(session);
+          if (session.processedMs >= lastGroup.endMs) {
+            lastGroup.endMs = session.processedMs;
+            lastGroup.completedAt = session.processedAt;
+          }
+        }
+      }
+
+      for (const group of groups) {
+        const extractedCount = group.sessions.filter((s) => s.extracted).length;
+        const inferredFiles = [];
+        if (extractedCount > 0) {
+          if (memoryFileKeyExists(memoryRoot, "memory_summary.md")) {
+            inferredFiles.push({ key: "memory_summary.md", exists: true });
+          }
+          if (memoryFileKeyExists(memoryRoot, "MEMORY.md")) {
+            inferredFiles.push({ key: "MEMORY.md", exists: true });
+          }
+          const seenSlugs = new Set();
+          for (const s of group.sessions) {
+            if (s.extracted && s.projectSlug && !seenSlugs.has(s.projectSlug)) {
+              seenSlugs.add(s.projectSlug);
+              const pKey = `projects/${s.projectSlug}.md`;
+              if (memoryFileKeyExists(memoryRoot, pKey)) {
+                inferredFiles.push({ key: pKey, exists: true });
+              }
+            }
+          }
+        }
+
+        batches.push({
+          batchId: `legacy-${group.completedAt.replace(/[-:.TZ+]/g, "").slice(0, 14)}`,
+          completedAt: group.completedAt,
+          trigger: "legacy",
+          sessionCount: group.sessions.length,
+          extractedCount,
+          updatedFiles: inferredFiles,
+          sessions: group.sessions.map((s) => ({
+            conversationId: s.conversationId,
+            projectSlug: s.projectSlug,
+            workspacePath: s.workspacePath,
+            rawMemoryFile: s.rawMemoryFile,
+            rawExists: s.rawExists,
+            extracted: s.extracted,
+          })),
+        });
+      }
+    } catch {
+      // 忽略 state.json 解析异常
+    }
+  }
+
+  batches.sort((a, b) => (Date.parse(b.completedAt) || 0) - (Date.parse(a.completedAt) || 0));
+  return {
+    totalBatches: batches.length,
+    batches: batches.slice(0, 100),
+  };
+}
+
 function buildFileMeta(memoryRoot, key, label, kind) {
   const fullPath = key.startsWith("projects/")
     ? path.join(memoryRoot, "projects", key.slice("projects/".length))
@@ -647,6 +858,42 @@ app.api(
 app.api("/api/overview", () => buildOverviewPayload(), "GET");
 app.api("/api/live-status", () => fetchLiveAutomationStatus(), "GET");
 app.api("/api/check-update", () => checkForUpdate(), "GET");
+app.api("/api/history", () => buildConsolidationHistory(getMemoryRoot()), "GET");
+
+app.api(
+  "/api/raw-memory",
+  (data) => {
+    const memoryRoot = getMemoryRoot();
+    ensureMemoryVaultInitialized(memoryRoot);
+
+    let resolved;
+    try {
+      resolved = resolveRawMemoryPath(memoryRoot, data.file);
+    } catch (error) {
+      return new Response(JSON.stringify({ error: error.message }), {
+        status: 400,
+        contentType: "application/json",
+      });
+    }
+
+    if (!fs.existsSync(resolved.filePath)) {
+      return new Response(JSON.stringify({ error: "未找到对应的原始提炼笔记文件" }), {
+        status: 404,
+        contentType: "application/json",
+      });
+    }
+
+    const content = fs.readFileSync(resolved.filePath, "utf8");
+    const stat = fs.statSync(resolved.filePath);
+    return {
+      file: resolved.file,
+      content,
+      charCount: content.length,
+      updatedAt: stat.mtime.toISOString(),
+    };
+  },
+  "GET"
+);
 
 app.api(
   "/api/apply-update",

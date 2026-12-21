@@ -3,8 +3,8 @@
  *
  * 提供四个子命令，供后台定时整理任务和手动整理流程调用：
  * 1. status       ：查看记忆库现状与待整理队列数量。
- * 2. prepare      ：加锁、筛选闲置新会话、清洗并脱敏导出到 staging/ 目录。
- * 3. complete     ：更新已整理进度、安全清理队列与临时文件并释放锁。
+ * 2. prepare      ：加锁、筛选闲置新会话、清洗脱敏导出到 staging/，并记录整理前记忆文件快照。
+ * 3. complete     ：更新已整理进度、自动检测本批改动了哪些记忆文件、追加写入 history.jsonl（保留最近 100 批）并释放锁。
  * 4. release-lock ：异常中断时手动释放整理锁。
  */
 
@@ -15,35 +15,20 @@ import {
   LOCK_STALE_MS,
   MAX_SESSION_CHARS,
   MAX_TURN_CHARS,
+  cleanUserInput,
   ensureMemoryVaultInitialized,
   getMemoryRoot,
-  hasIgnoredPathSegment,
+  loadMemoryState,
   makeProjectSlug,
   makeSafeFilename,
   redactSecrets,
+  scanEligiblePendingSessions,
   writeJsonAtomic,
   writeStdoutJson,
 } from "./memory_core.mjs";
 
-/**
- * 读取已处理会话状态文件；不存在或损坏时返回默认结构。
- */
-function loadState(memoryRoot) {
-  const statePath = path.join(memoryRoot, "state.json");
-  if (!fs.existsSync(statePath)) {
-    return { version: 1, lastConsolidatedAt: "", processed: {} };
-  }
-
-  try {
-    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
-    if (parsed && typeof parsed === "object" && parsed.processed && typeof parsed.processed === "object") {
-      return parsed;
-    }
-  } catch {
-    // 文件损坏时退回干净结构，避免阻塞后续整理
-  }
-  return { version: 1, lastConsolidatedAt: "", processed: {} };
-}
+// 整理批次历史日志最多保留最近 100 批，防止文件无限膨胀
+const MAX_HISTORY_ENTRIES = 100;
 
 /**
  * 尝试获取整理锁；若已有活跃锁返回 false，若锁文件超时残留则自动清理后重新加锁。
@@ -97,9 +82,6 @@ function acquireLock(memoryRoot) {
   }
 }
 
-/**
- * 释放整理锁文件。
- */
 function releaseLock(memoryRoot) {
   const lockPath = path.join(memoryRoot, ".consolidate.lock");
   if (!fs.existsSync(lockPath)) {
@@ -113,21 +95,147 @@ function releaseLock(memoryRoot) {
 }
 
 /**
- * 去掉 USER_INPUT 中的系统附加元数据标签，只保留用户真正提出的内容。
+ * 采集记忆目录内可编辑记忆文件与 raw_memories 的当前元信息快照，
+ * 供 complete 阶段确定性比对本批到底改动了哪些文件。
  */
-function cleanUserInput(rawContent) {
-  if (!rawContent) {
+function captureMemoryFilesSnapshot(memoryRoot) {
+  const snapshot = {};
+
+  function recordFile(relKey, absPath) {
+    if (!fs.existsSync(absPath)) {
+      return;
+    }
+    try {
+      const stat = fs.statSync(absPath);
+      if (stat.isFile()) {
+        snapshot[relKey] = { size: stat.size, mtimeMs: stat.mtimeMs };
+      }
+    } catch {
+      // 忽略单文件读取异常
+    }
+  }
+
+  recordFile("memory_summary.md", path.join(memoryRoot, "memory_summary.md"));
+  recordFile("MEMORY.md", path.join(memoryRoot, "MEMORY.md"));
+
+  const projectsDir = path.join(memoryRoot, "projects");
+  if (fs.existsSync(projectsDir)) {
+    for (const name of fs.readdirSync(projectsDir).sort()) {
+      if (name.endsWith(".md")) {
+        recordFile(`projects/${name}`, path.join(projectsDir, name));
+      }
+    }
+  }
+
+  const rawDir = path.join(memoryRoot, "raw_memories");
+  if (fs.existsSync(rawDir)) {
+    for (const name of fs.readdirSync(rawDir).sort()) {
+      if (name.endsWith(".md")) {
+        recordFile(`raw_memories/${name}`, path.join(rawDir, name));
+      }
+    }
+  }
+
+  return snapshot;
+}
+
+/**
+ * 对比整理前后的文件快照，分离出：
+ * - updatedMemoryFiles：被新增或修改的 memory_summary.md / MEMORY.md / projects/*.md
+ * - touchedRawFiles：本批新增或修改的 raw_memories/*.md 文件名列表
+ */
+function diffSnapshots(beforeSnap, afterSnap) {
+  const updatedMemoryFiles = [];
+  const touchedRawFiles = [];
+
+  for (const [relKey, afterMeta] of Object.entries(afterSnap)) {
+    const prevMeta = beforeSnap ? beforeSnap[relKey] : null;
+    const changed =
+      !prevMeta ||
+      prevMeta.size !== afterMeta.size ||
+      Math.abs(prevMeta.mtimeMs - afterMeta.mtimeMs) >= 1;
+
+    if (!changed) {
+      continue;
+    }
+
+    if (relKey.startsWith("raw_memories/")) {
+      touchedRawFiles.push(relKey.slice("raw_memories/".length));
+    } else {
+      updatedMemoryFiles.push(relKey);
+    }
+  }
+
+  updatedMemoryFiles.sort();
+  touchedRawFiles.sort();
+  return { updatedMemoryFiles, touchedRawFiles };
+}
+
+/**
+ * 为某场会话匹配其对应的 raw_memories 文件名（优先匹配本批刚写入的，再回退到目录已有匹配）。
+ */
+function findRawMemoryForConversation(memoryRoot, conversationId, touchedRawFiles) {
+  const shortId = String(conversationId || "").slice(0, 8).toLowerCase();
+  if (!shortId) {
     return "";
   }
-  const text = String(rawContent);
-  const match = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-  if (match) {
-    return match[1].trim();
+
+  for (const name of touchedRawFiles) {
+    if (name.toLowerCase().includes(shortId)) {
+      return name;
+    }
   }
-  return text
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, "")
-    .trim();
+
+  const rawDir = path.join(memoryRoot, "raw_memories");
+  if (!fs.existsSync(rawDir)) {
+    return "";
+  }
+  const matches = fs
+    .readdirSync(rawDir)
+    .filter((name) => name.endsWith(".md") && name.toLowerCase().includes(shortId))
+    .sort();
+  return matches.length > 0 ? matches[matches.length - 1] : "";
+}
+
+/**
+ * 追加一条整理批次记录到 history.jsonl，并滚动保留最近 MAX_HISTORY_ENTRIES 批（原子写回）。
+ */
+function appendHistoryEntry(memoryRoot, entry) {
+  const historyPath = path.join(memoryRoot, "history.jsonl");
+  const records = [];
+
+  if (fs.existsSync(historyPath)) {
+    try {
+      const content = fs.readFileSync(historyPath, "utf8");
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) {
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object") {
+            records.push(parsed);
+          }
+        } catch {
+          // 跳过损坏的单行
+        }
+      }
+    } catch {
+      // 忽略读取异常
+    }
+  }
+
+  records.push(entry);
+  const trimmedRecords =
+    records.length > MAX_HISTORY_ENTRIES
+      ? records.slice(records.length - MAX_HISTORY_ENTRIES)
+      : records;
+
+  const tempPath = `${historyPath}.${process.pid}.${Date.now()}.tmp`;
+  const body = `${trimmedRecords.map((item) => JSON.stringify(item)).join("\n")}\n`;
+  fs.writeFileSync(tempPath, body, "utf8");
+  fs.renameSync(tempPath, historyPath);
 }
 
 /**
@@ -203,7 +311,6 @@ function extractTranscriptDigest(transcriptPath) {
       }
       block = `### 助手 (${createdAt})\n${parts.join("\n")}\n`;
     } else {
-      // 跳过冗长的原始工具输出和内部思考过程，降低 token 消耗与噪声
       continue;
     }
 
@@ -223,16 +330,12 @@ function extractTranscriptDigest(transcriptPath) {
   };
 }
 
-/**
- * 列出目录下匹配扩展名的文件列表。
- */
 function listFilesByExt(dirPath, ext) {
   if (!fs.existsSync(dirPath)) {
     return [];
   }
-  const names = fs.readdirSync(dirPath).sort();
   const matched = [];
-  for (const name of names) {
+  for (const name of fs.readdirSync(dirPath).sort()) {
     if (name.endsWith(ext)) {
       matched.push(path.join(dirPath, name));
     }
@@ -242,7 +345,7 @@ function listFilesByExt(dirPath, ext) {
 
 function handleStatus(memoryRoot) {
   ensureMemoryVaultInitialized(memoryRoot);
-  const state = loadState(memoryRoot);
+  const state = loadMemoryState(memoryRoot);
   const pendingFiles = listFilesByExt(path.join(memoryRoot, "pending"), ".json");
   const projectFiles = listFilesByExt(path.join(memoryRoot, "projects"), ".md");
   const rawFiles = listFilesByExt(path.join(memoryRoot, "raw_memories"), ".md");
@@ -275,11 +378,9 @@ function handlePrepare(memoryRoot, options) {
     return;
   }
 
-  const pendingDir = path.join(memoryRoot, "pending");
   const stagingDir = path.join(memoryRoot, "staging");
   fs.mkdirSync(stagingDir, { recursive: true });
 
-  // 清理上一次残留的临时导出文件
   for (const entry of fs.readdirSync(stagingDir)) {
     const fullPath = path.join(stagingDir, entry);
     try {
@@ -291,76 +392,20 @@ function handlePrepare(memoryRoot, options) {
     }
   }
 
-  const pendingFiles = listFilesByExt(pendingDir, ".json");
-  if (pendingFiles.length === 0) {
-    releaseLock(memoryRoot);
-    writeStdoutJson({ status: "noop", message: "暂无待整理会话", staged: [] }, true);
-    return;
-  }
-
-  const state = loadState(memoryRoot);
-  const processedMap = state.processed || {};
-  const nowSec = Date.now() / 1000;
-  const idleSeconds = Math.max(0, options.idleMinutes) * 60;
   const excludeConvId =
     options.excludeConversationId || (process.env.ANTIGRAVITY_CONVERSATION_ID || "").trim();
 
-  const candidates = [];
-  for (const pendingFile of pendingFiles) {
-    let meta;
-    try {
-      meta = JSON.parse(fs.readFileSync(pendingFile, "utf8"));
-    } catch {
-      continue;
-    }
+  const candidates = scanEligiblePendingSessions(memoryRoot, {
+    idleMinutes: options.idleMinutes,
+    force: options.force,
+    excludeConversationId: excludeConvId,
+  });
 
-    const convId = String(meta.conversationId || "").trim();
-    const transcriptPath = String(meta.transcriptPath || "").trim();
-    const updatedAt = Number(meta.updatedAt || 0);
-
-    if (!convId || !transcriptPath) {
-      continue;
-    }
-    if (excludeConvId && convId === excludeConvId) {
-      continue;
-    }
-    if (hasIgnoredPathSegment(transcriptPath)) {
-      continue;
-    }
-    if (!options.force && nowSec - updatedAt < idleSeconds) {
-      continue;
-    }
-
-    if (!fs.existsSync(transcriptPath)) {
-      // 对话日志已被删掉时清理失效排队项
-      try {
-        fs.unlinkSync(pendingFile);
-      } catch {
-        // 忽略删除异常
-      }
-      continue;
-    }
-
-    const stat = fs.statSync(transcriptPath);
-    const prev = processedMap[convId];
-    if (prev) {
-      const prevSize = Number(prev.transcriptSize ?? -1);
-      const prevMtimeMs = Number(prev.transcriptMtimeMs ?? -1);
-      if (stat.size === prevSize && Math.abs(stat.mtimeMs - prevMtimeMs) < 1) {
-        try {
-          fs.unlinkSync(pendingFile);
-        } catch {
-          // 忽略删除异常
-        }
-        continue;
-      }
-    }
-
-    candidates.push({ updatedAt, pendingFile, meta, transcriptPath, stat });
+  if (candidates.length === 0) {
+    releaseLock(memoryRoot);
+    writeStdoutJson({ status: "noop", message: "当前没有达到整理条件的新会话", staged: [] }, true);
+    return;
   }
-
-  // 按时间先后顺序整理，保持记忆演进顺序自然
-  candidates.sort((a, b) => a.updatedAt - b.updatedAt);
 
   const stagedItems = [];
   for (const candidate of candidates) {
@@ -427,31 +472,36 @@ function handlePrepare(memoryRoot, options) {
     return;
   }
 
+  // 记录本批整理前的文件快照，供 complete 阶段精确计算本批更新了哪些记忆文件
+  const trigger = options.trigger || (options.force ? "manual" : "scheduled");
+  const beforeSnapshot = captureMemoryFilesSnapshot(memoryRoot);
+
   writeJsonAtomic(path.join(stagingDir, "manifest.json"), {
-    createdAtIso: new Date().toISOString(),
+    startedAtIso: new Date().toISOString(),
+    trigger,
+    beforeSnapshot,
     staged: stagedItems,
   });
 
-  writeStdoutJson(
-    { status: "ready", count: stagedItems.length, staged: stagedItems },
-    true
-  );
+  writeStdoutJson({ status: "ready", count: stagedItems.length, staged: stagedItems }, true);
 }
 
 function handleComplete(memoryRoot, options) {
   const stagingDir = path.join(memoryRoot, "staging");
   const manifestPath = path.join(stagingDir, "manifest.json");
-  const state = loadState(memoryRoot);
+  const state = loadMemoryState(memoryRoot);
   const processedMap = state.processed || {};
 
+  let manifest = {};
   let stagedItems = [];
   if (fs.existsSync(manifestPath)) {
     try {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       if (Array.isArray(manifest.staged)) {
         stagedItems = manifest.staged;
       }
     } catch {
+      manifest = {};
       stagedItems = [];
     }
   }
@@ -471,8 +521,15 @@ function handleComplete(memoryRoot, options) {
   }
 
   const nowIso = new Date().toISOString();
+  const afterSnapshot = captureMemoryFilesSnapshot(memoryRoot);
+  const { updatedMemoryFiles, touchedRawFiles } = diffSnapshots(
+    manifest.beforeSnapshot || null,
+    afterSnapshot
+  );
+
   const completedIds = [];
   const keptPendingIds = [];
+  const sessionRecords = [];
 
   for (const item of stagedItems) {
     const convId = String(item.conversationId || "");
@@ -480,16 +537,26 @@ function handleComplete(memoryRoot, options) {
       continue;
     }
 
+    const rawMemoryFile = findRawMemoryForConversation(memoryRoot, convId, touchedRawFiles);
     processedMap[convId] = {
       processedAt: nowIso,
       transcriptSize: item.transcriptSize || 0,
       transcriptMtimeMs: item.transcriptMtimeMs || 0,
       projectSlug: item.projectSlug || "",
       workspacePath: item.workspacePath || "",
+      ...(rawMemoryFile ? { rawMemoryFile } : {}),
     };
     completedIds.push(convId);
 
-    // 若排队文件在整理期间收到了新对话轮次，则保留排队文件待下次继续整理
+    sessionRecords.push({
+      conversationId: convId,
+      projectSlug: item.projectSlug || "",
+      workspacePath: item.workspacePath || "",
+      turnCount: item.turnCount || 0,
+      rawMemoryFile,
+      extracted: Boolean(rawMemoryFile),
+    });
+
     const pendingFile = String(item.pendingFile || "");
     const stagedUpdatedAt = Number(item.queuedUpdatedAt || 0);
     if (pendingFile && fs.existsSync(pendingFile)) {
@@ -519,6 +586,17 @@ function handleComplete(memoryRoot, options) {
   state.processed = processedMap;
   if (completedIds.length > 0) {
     state.lastConsolidatedAt = nowIso;
+    const batchId = `${nowIso.replace(/[-:.TZ]/g, "").slice(0, 14)}-${process.pid}`;
+    appendHistoryEntry(memoryRoot, {
+      batchId,
+      startedAt: manifest.startedAtIso || nowIso,
+      completedAt: nowIso,
+      trigger: manifest.trigger || "scheduled",
+      sessionCount: sessionRecords.length,
+      extractedCount: sessionRecords.filter((s) => s.extracted).length,
+      updatedFiles: updatedMemoryFiles,
+      sessions: sessionRecords,
+    });
   }
   writeJsonAtomic(path.join(memoryRoot, "state.json"), state);
 
@@ -541,21 +619,20 @@ function handleComplete(memoryRoot, options) {
       status: "completed",
       completedIds,
       keptPendingIds,
+      updatedFiles: updatedMemoryFiles,
       lastConsolidatedAt: state.lastConsolidatedAt || "",
     },
     true
   );
 }
 
-/**
- * 解析命令行参数，保持直观、零外部依赖。
- */
 function parseCliArgs(argv) {
   const command = argv[0] || "";
   const options = {
     idleMinutes: 15,
     maxSessions: 10,
     excludeConversationId: "",
+    trigger: "",
     force: false,
     allStaged: false,
     conversationIds: "",
@@ -575,6 +652,9 @@ function parseCliArgs(argv) {
       i += 1;
     } else if (arg === "--exclude-conversation-id" && argv[i + 1] !== undefined) {
       options.excludeConversationId = String(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--trigger" && argv[i + 1] !== undefined) {
+      options.trigger = String(argv[i + 1]);
       i += 1;
     } else if (arg === "--conversation-ids" && argv[i + 1] !== undefined) {
       options.conversationIds = String(argv[i + 1]);

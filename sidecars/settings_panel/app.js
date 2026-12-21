@@ -42,6 +42,7 @@
     currentFileKey: "memory_summary.md",
     dirty: false,
     reloadTimer: null,
+    rawCache: new Map(),
   };
 
   function pad2(num) {
@@ -292,7 +293,7 @@
 
     if (live.status === "SIDECAR_STATUS_RUNNING") {
       dot.className = "status-dot running";
-      title.textContent = "内置定时整理：运行中（已隐藏于插件内部）";
+      title.textContent = "内置定时整理：运行中";
       const parts = [];
       if (live.nextRunUtc) {
         const localNext = formatLocalTime(live.nextRunUtc);
@@ -532,21 +533,298 @@
     }
   }
 
+  function switchTab(target) {
+    for (const b of document.querySelectorAll(".tab")) {
+      const active = b.dataset.tab === target;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    }
+    $("panel-schedule").classList.toggle("active", target === "schedule");
+    $("panel-history").classList.toggle("active", target === "history");
+    $("panel-memories").classList.toggle("active", target === "memories");
+
+    if (target === "history") {
+      loadHistory();
+    } else if (target === "memories" && !state.dirty) {
+      loadMemoryFile(state.currentFileKey);
+    }
+  }
+
+  function formatBatchTime(isoText) {
+    if (!isoText) {
+      return "未知时间";
+    }
+    const date = new Date(isoText);
+    if (Number.isNaN(date.getTime())) {
+      return isoText;
+    }
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(
+      date.getHours()
+    )}:${pad2(date.getMinutes())}`;
+  }
+
+  function getTriggerMeta(trigger) {
+    if (trigger === "manual") {
+      return { label: "手动整理", cls: "badge manual" };
+    }
+    if (trigger === "legacy") {
+      return { label: "历史记录", cls: "badge" };
+    }
+    return { label: "定时自动", cls: "badge auto" };
+  }
+
+  function formatProjectLabel(projectSlug, workspacePath) {
+    if (workspacePath) {
+      const cleaned = String(workspacePath).replace(/[\\/]+$/, "");
+      const parts = cleaned.split(/[\\/]/);
+      const last = parts[parts.length - 1];
+      if (last) {
+        return last;
+      }
+    }
+    if (projectSlug) {
+      return projectSlug.replace(/-[0-9a-f]{8}$/i, "");
+    }
+    return "通用对话";
+  }
+
+  async function jumpToMemoryFile(fileKey) {
+    state.currentFileKey = fileKey;
+    state.dirty = false;
+    const select = $("memory-select");
+    if (!Array.from(select.options).some((opt) => opt.value === fileKey)) {
+      await loadOverview(false);
+    }
+    select.value = fileKey;
+    switchTab("memories");
+    await loadMemoryFile(fileKey);
+  }
+
+  async function toggleRawPreview(fileName, btn, previewEl) {
+    if (!previewEl.classList.contains("hidden")) {
+      previewEl.classList.add("hidden");
+      btn.textContent = "查看提炼笔记";
+      return;
+    }
+
+    if (state.rawCache.has(fileName)) {
+      previewEl.textContent = state.rawCache.get(fileName);
+      previewEl.classList.remove("hidden");
+      btn.textContent = "收起笔记";
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "读取中...";
+    try {
+      const res = await apiFetch(`/api/raw-memory?file=${encodeURIComponent(fileName)}`, {
+        method: "GET",
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `读取失败 (${res.status})`);
+      }
+      state.rawCache.set(fileName, data.content);
+      previewEl.textContent = data.content;
+      previewEl.classList.remove("hidden");
+      btn.textContent = "收起笔记";
+    } catch (error) {
+      previewEl.textContent = `读取失败：${error.message}`;
+      previewEl.classList.remove("hidden");
+      btn.textContent = "收起笔记";
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function renderHistory(data) {
+    const summaryEl = $("history-summary");
+    const listEl = $("history-list");
+    const batches = Array.isArray(data.batches) ? data.batches : [];
+
+    summaryEl.textContent = `共记录 ${batches.length} 批整理`;
+    listEl.innerHTML = "";
+
+    if (batches.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "history-empty";
+      empty.textContent = "还没有整理记录；等有新对话完成首次整理后，这里会自动按批次展示每次提炼结果。";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (let idx = 0; idx < batches.length; idx += 1) {
+      const batch = batches[idx];
+      const details = document.createElement("details");
+      details.className = "batch-card";
+      if (idx === 0) {
+        details.open = true;
+      }
+
+      const summary = document.createElement("summary");
+      summary.className = "batch-summary";
+
+      const topRow = document.createElement("div");
+      topRow.className = "batch-top";
+
+      const timeSpan = document.createElement("span");
+      timeSpan.className = "batch-time";
+      timeSpan.textContent = formatBatchTime(batch.completedAt);
+
+      const badges = document.createElement("div");
+      badges.className = "batch-badges";
+
+      const trig = getTriggerMeta(batch.trigger);
+      const trigBadge = document.createElement("span");
+      trigBadge.className = trig.cls;
+      trigBadge.textContent = trig.label;
+      badges.appendChild(trigBadge);
+
+      const countBadge = document.createElement("span");
+      countBadge.className = "badge";
+      countBadge.textContent = `整理 ${batch.sessionCount} 场 · 提炼 ${batch.extractedCount} 份`;
+      badges.appendChild(countBadge);
+
+      topRow.appendChild(timeSpan);
+      topRow.appendChild(badges);
+
+      // 汇总本批涉及的项目名
+      const projectNames = [];
+      for (const s of batch.sessions || []) {
+        const name = formatProjectLabel(s.projectSlug, s.workspacePath);
+        if (!projectNames.includes(name)) {
+          projectNames.push(name);
+        }
+      }
+      const metaRow = document.createElement("div");
+      metaRow.className = "batch-meta";
+      metaRow.textContent = `涉及项目：${projectNames.join("、") || "通用"}`;
+
+      summary.appendChild(topRow);
+      summary.appendChild(metaRow);
+      details.appendChild(summary);
+
+      const body = document.createElement("div");
+      body.className = "batch-body";
+
+      // 1. 本批更新的记忆文件（可点击跳转编辑）
+      const filesSection = document.createElement("div");
+      const filesTitle = document.createElement("div");
+      filesTitle.className = "batch-section-title";
+      filesTitle.textContent =
+        batch.trigger === "legacy" ? "关联记忆文件（点击跳转查看）" : "本批更新的记忆文件（点击跳转查看）";
+      filesSection.appendChild(filesTitle);
+
+      const filePills = document.createElement("div");
+      filePills.className = "file-pills";
+      const updatedFiles = Array.isArray(batch.updatedFiles) ? batch.updatedFiles : [];
+      if (updatedFiles.length === 0) {
+        const none = document.createElement("span");
+        none.className = "muted";
+        none.textContent = "本批未改动记忆文件（会话无新增长期价值内容）";
+        filePills.appendChild(none);
+      } else {
+        for (const f of updatedFiles) {
+          const pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = f.exists ? "file-pill" : "file-pill missing";
+          pill.textContent = f.key;
+          if (f.exists) {
+            pill.title = `前往“记忆文件”页打开 ${f.key}`;
+            pill.addEventListener("click", () => jumpToMemoryFile(f.key));
+          } else {
+            pill.disabled = true;
+            pill.title = "该文件已被移除";
+          }
+          filePills.appendChild(pill);
+        }
+      }
+      filesSection.appendChild(filePills);
+      body.appendChild(filesSection);
+
+      // 2. 本批整理的会话清单与原始提炼笔记
+      const sessionsSection = document.createElement("div");
+      const sessionsTitle = document.createElement("div");
+      sessionsTitle.className = "batch-section-title";
+      sessionsTitle.textContent = "本批处理的对话";
+      sessionsSection.appendChild(sessionsTitle);
+
+      const sessionList = document.createElement("div");
+      sessionList.className = "session-list";
+      for (const s of batch.sessions || []) {
+        const card = document.createElement("div");
+        card.className = "session-item";
+
+        const row = document.createElement("div");
+        row.className = "session-row";
+
+        const left = document.createElement("div");
+        const titleDiv = document.createElement("div");
+        titleDiv.className = "session-title";
+        const projName = formatProjectLabel(s.projectSlug, s.workspacePath);
+        const shortId = String(s.conversationId || "").slice(0, 8);
+        titleDiv.textContent = `${projName} · 会话 ${shortId}`;
+        left.appendChild(titleDiv);
+
+        if (s.workspacePath) {
+          const pathDiv = document.createElement("div");
+          pathDiv.className = "session-path";
+          pathDiv.textContent = s.workspacePath;
+          left.appendChild(pathDiv);
+        }
+        row.appendChild(left);
+
+        const right = document.createElement("div");
+        right.className = "batch-badges";
+        const previewPre = document.createElement("pre");
+        previewPre.className = "raw-preview hidden";
+
+        if (s.rawExists && s.rawMemoryFile) {
+          const rawBtn = document.createElement("button");
+          rawBtn.type = "button";
+          rawBtn.className = "ghost-btn sm";
+          rawBtn.textContent = "查看提炼笔记";
+          rawBtn.addEventListener("click", () => toggleRawPreview(s.rawMemoryFile, rawBtn, previewPre));
+          right.appendChild(rawBtn);
+        } else {
+          const skipBadge = document.createElement("span");
+          skipBadge.className = "badge";
+          skipBadge.textContent = s.extracted ? "笔记已归档或移除" : "无长期价值跳过";
+          right.appendChild(skipBadge);
+        }
+
+        row.appendChild(right);
+        card.appendChild(row);
+        card.appendChild(previewPre);
+        sessionList.appendChild(card);
+      }
+
+      sessionsSection.appendChild(sessionList);
+      body.appendChild(sessionsSection);
+      details.appendChild(body);
+      listEl.appendChild(details);
+    }
+  }
+
+  async function loadHistory() {
+    const summaryEl = $("history-summary");
+    summaryEl.textContent = "正在加载历次整理记录...";
+    try {
+      const res = await apiFetch("/api/history", { method: "GET" });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `加载失败 (${res.status})`);
+      }
+      state.rawCache.clear();
+      renderHistory(data);
+    } catch (error) {
+      summaryEl.textContent = `读取整理记录失败：${error.message}`;
+    }
+  }
+
   // 绑定 Tab 切换
   for (const tabBtn of document.querySelectorAll(".tab")) {
-    tabBtn.addEventListener("click", () => {
-      const target = tabBtn.dataset.tab;
-      for (const b of document.querySelectorAll(".tab")) {
-        const active = b.dataset.tab === target;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", String(active));
-      }
-      $("panel-schedule").classList.toggle("active", target === "schedule");
-      $("panel-memories").classList.toggle("active", target === "memories");
-      if (target === "memories" && !state.dirty) {
-        loadMemoryFile(state.currentFileKey);
-      }
-    });
+    tabBtn.addEventListener("click", () => switchTab(tabBtn.dataset.tab));
   }
 
   // 绑定频率分段按钮
@@ -671,7 +949,12 @@
   }
 
   $("btn-save-schedule").addEventListener("click", saveSchedule);
-  $("btn-refresh").addEventListener("click", () => loadOverview(true));
+  $("btn-refresh").addEventListener("click", () => {
+    loadOverview(true);
+    if ($("panel-history").classList.contains("active")) {
+      loadHistory();
+    }
+  });
   $("btn-check-update").addEventListener("click", checkForUpdate);
   $("btn-apply-update").addEventListener("click", applyUpdate);
   $("btn-close-update").addEventListener("click", () => {
