@@ -270,6 +270,59 @@ function runSelfTest(installedPluginDir) {
     if (gateSkipJson.action !== "skip" || gateSkipJson.eligibleCount !== 0) {
       throw new Error(`gate 跳过返回异常: ${gateSkipRes.stdout}`);
     }
+
+    // 额外校验 MCP App 服务端能正常完成初始化握手、暴露左侧 global 入口并读取打包后的 HTML
+    const mcpServerPath = path.join(installedPluginDir, "scripts", "mcp_app_server.mjs");
+    const mcpLines = [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "selftest", version: "1.0.0" } },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "ui://memory-anchor/app.html" } }),
+    ].join("\n") + "\n";
+
+    const mcpRes = spawnSync(process.execPath, [mcpServerPath], {
+      cwd: installedPluginDir,
+      env,
+      input: mcpLines,
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    if (mcpRes.status !== 0) {
+      throw new Error(`MCP App 服务端自检失败: ${mcpRes.stderr || mcpRes.stdout}`);
+    }
+    const mcpResponses = String(mcpRes.stdout || "")
+      .split(/\r?\n/)
+      .filter((line) => line.trim())
+      .map((line) => JSON.parse(line));
+    const toolsResp = mcpResponses.find((r) => r.id === 2);
+    const openTool =
+      toolsResp &&
+      toolsResp.result &&
+      Array.isArray(toolsResp.result.tools) &&
+      toolsResp.result.tools.find((t) => t.name === "open_memory_anchor");
+    const entrypoints =
+      openTool &&
+      openTool._meta &&
+      openTool._meta["com.google.antigravity/ui"] &&
+      openTool._meta["com.google.antigravity/ui"].entrypoints;
+    if (!Array.isArray(entrypoints) || !entrypoints.some((e) => e.type === "global")) {
+      throw new Error("MCP App 未声明左侧栏 global 入口");
+    }
+    const resReadResp = mcpResponses.find((r) => r.id === 3);
+    const htmlItem =
+      resReadResp &&
+      resReadResp.result &&
+      Array.isArray(resReadResp.result.contents) &&
+      resReadResp.result.contents[0];
+    if (!htmlItem || htmlItem.mimeType !== "text/html;profile=mcp-app" || !htmlItem.text) {
+      throw new Error("MCP App HTML 资源读取异常");
+    }
+
     return { passed: true };
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -349,10 +402,31 @@ function main() {
   const memoryRoot = getMemoryRoot();
 
   let pluginInstalled = false;
+  let removedLegacySettingsSidecar = false;
   if (!options.setupAutomationOnly) {
     if (!isSameDirectory(sourcePluginRoot, installedPluginDir)) {
       copyPluginTree(sourcePluginRoot, installedPluginDir);
       pluginInstalled = true;
+    }
+    // v2.0.0 起可视化管理页升级为官方 MCP App（支持左侧常驻入口 + 右侧辅助栏），清理旧版 settings_panel Sidecar 避免入口重复。
+    // Windows 下若旧版 settings_panel 进程正以该目录作为 cwd 运行，直接 rmdir 会触发 EPERM；
+    // 先逐个删掉目录内文件（尤其是 sidecar.json，删掉后宿主立即停止发现并回收旧进程），再尽力移除空目录。
+    const legacySettingsDir = path.join(installedPluginDir, "sidecars", "settings_panel");
+    if (fs.existsSync(legacySettingsDir)) {
+      for (const entry of fs.readdirSync(legacySettingsDir, { withFileTypes: true })) {
+        const entryPath = path.join(legacySettingsDir, entry.name);
+        try {
+          fs.rmSync(entryPath, { recursive: true, force: true });
+        } catch {
+          // 忽略单个仍被占用的文件
+        }
+      }
+      try {
+        fs.rmSync(legacySettingsDir, { recursive: true, force: true });
+      } catch {
+        // Windows 下目录句柄待旧进程退出后即可释放，sidecar.json 已删除不影响升级结果
+      }
+      removedLegacySettingsSidecar = !fs.existsSync(path.join(legacySettingsDir, "sidecar.json"));
     }
   }
 
@@ -388,6 +462,7 @@ function main() {
       pluginName: PLUGIN_NAME,
       pluginDir: installedPluginDir,
       pluginCopied: pluginInstalled,
+      removedLegacySettingsSidecar,
       memoryRoot,
       preservedExistingConfig,
       automation: automationResult

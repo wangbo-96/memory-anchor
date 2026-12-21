@@ -6,7 +6,7 @@
 
 - **开机自动带小抄（`SessionStart` 钩子）**：每次开启新对话，自动把精简版摘要（`memory_summary.md`）注入上下文，并附上当前工作区的专属记忆指针。
 - **下班毫秒级排队（`Stop` 钩子）**：每轮对话结束仅花极短时间登记会话元数据到待整理队列，绝不拖慢聊天，同时自动跳过整理任务本身防止死循环。
-- **内置图形化设置侧边栏（UI Sidecar）**：在 Antigravity 桌面端侧边栏里一站式管理后台定时频率（每小时 / 每 2 小时 / 每 4 小时 / 每天定时 / 自定义 Cron）、夜间免打扰时段（带 24 小时预览条）、整理模型（自动同步当前账号可用的 `Gemini Helium` / `Hydrogen` / `Carbon` / `Neon` / `Orchestrator` / `Claude` 模型，同时保留 `flash_lite` / `flash` / `pro` 自动档位）、闲置等待时间、单批会话上限、会话复用策略，按批次查看历次整理记录与提炼笔记（支持一键跳转回原对话、点击更新的文件标签直达编辑），实时查看后台运行状态与调度日志，并在线检查更新和编辑本地记忆文件。
+- **左侧常驻管理中心 & 右侧辅助栏（官方 MCP App）**：在 Antigravity 桌面端左侧导航栏（`Automations`、`Plugins` 下方）直接提供常驻 **`Memory Anchor`** 按钮一键打开全宽管理页（也支持从右侧栏 `+` 号或 `Plugins` 菜单打开）。一站式管理后台定时频率（每小时 / 每 2 小时 / 每 4 小时 / 每天定时 / 自定义 Cron）、夜间免打扰时段（带 24 小时预览条）、整理模型（自动同步当前账号可用的 `Gemini Helium` / `Hydrogen` / `Carbon` / `Neon` / `Orchestrator` / `Claude` 模型，同时保留 `flash_lite` / `flash` / `pro` 自动档位）、闲置等待时间、单批会话上限、会话复用策略，按批次查看历次整理记录与提炼笔记（支持一键复制会话 ID、点击更新的文件标签直达编辑），查看调度器运行状态与日志，并在线检查更新和编辑本地记忆文件。
 - **后台零消耗门卫 + 两步脱敏整理（定时自动化 + 技能手册）**：
   - **门卫预检（`consolidation_gate.mjs`）**：每次到点先花极短时间纯本地检查有没有达到闲置条件的新对话——**没有就直接退出，不启动任何会话、零额度消耗**；有才拉起整理会话；
   - **Phase 1**：只扫闲置超过 15 分钟的新对话，自动用正则涂黑密码、API Key、Token 与私钥为 `[REDACTED_SECRET]`，再做二次把关提取有长期价值的经验；
@@ -46,7 +46,7 @@
 3. 严禁直接修改 `~/.gemini/config/config.json` 或替用户私自启用插件。
 4. 验证插件已被 Antigravity 发现后，在回复中给出：
    - 插件管理入口链接：`[memory-anchor](customization://memory-anchor)`（若因插件内置定时任务权限审查而处于停用状态，引导用户点此链接确认开启即可）
-   - 插件正常运行后，可给出侧边栏直达按钮：`[Memory Anchor](sidecar://memory-anchor/settings_panel/)`
+   - 插件启用后，Antigravity 左侧导航栏会自动出现常驻 **`Memory Anchor`** 按钮（一键打开全宽管理页），也可在右侧栏 `+` 号或 `Plugins` 菜单中打开。
 
 ---
 
@@ -80,7 +80,7 @@ node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-aut
   `node scripts/deploy.mjs --tz "Asia/Shanghai"`
 - 指定整理使用的模型与策略（可直接传 `agy models` 中的具体模型 ID 如 `gemini-helium-medium`，或传自动档位 `flash_lite` / `flash` / `pro`）：
   `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --model "gemini-helium-medium" --idle-minutes 30 --max-sessions 15`
-- 也可以直接在内置侧边栏 `[Memory Anchor](sidecar://memory-anchor/settings_panel/)` 中可视化调整全部排期、模型与策略参数，并查看最近调度日志（定时任务已内置在插件内，启停随插件本身控制）。
+- 也可以直接点击 Antigravity 左侧栏常驻的 **`Memory Anchor`** 按钮，在可视化页面中调整全部排期、模型与策略参数，并查看最近调度日志（定时任务已内置在插件内，启停随插件本身控制）。
 - 只装插件、不创建定时任务（纯手动整理模式）：
   `node scripts/deploy.mjs --skip-automation`
 
@@ -100,7 +100,7 @@ node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-aut
 └── state.json            # 已处理会话进度记录
 ```
 
-- **图形化设置页（推荐，Antigravity 桌面端）**：直接打开内置侧边栏 `[Memory Anchor](sidecar://memory-anchor/settings_panel/)`，用开关和下拉框调整夜间免打扰时段，或直接编辑记忆文件。
+- **图形化管理中心（推荐，Antigravity 桌面端）**：直接点击左侧导航栏常驻的 **`Memory Anchor`** 按钮（或右侧栏 `Plugins` 菜单），用开关和下拉框调整夜间免打扰时段、整理模型，查阅历次整理记录，或直接编辑记忆文件。
 - **随时手改**：也可以直接用任意编辑器打开 `MEMORY.md` 或 `memory_summary.md` 修改或删除。
 - **口头操作**：对话中直接说“记住：……”或“删掉关于……的记忆”。
 - **立即整理**：对助手说“立刻整理一下最近的记忆”或输入 `/memory-consolidation`。
@@ -113,8 +113,8 @@ node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-aut
 
 所有更新方式都会**自动保留原有记忆文件（`~/.gemini/memories/`）和该电脑已自定义的定时、免打扰、模型与策略设置**，不会重置你的个性化配置，也无需重新开启已经启用过的定时开关。
 
-### 方式一：在侧边栏里一键检查并更新（推荐）
-打开右侧 **Memory Anchor** 侧边栏，点右上角的 **检查更新**；检测到 GitHub 有新版本后，直接点 **一键无损更新** 即可。
+### 方式一：在管理界面里一键检查并更新（推荐）
+点左侧栏 **`Memory Anchor`** 打开管理页，点右上角的 **检查更新**；检测到 GitHub 有新版本后，直接点 **一键无损更新** 即可。
 
 ### 方式二：一句话让 Antigravity 自动更新
 在对话框直接发送：
