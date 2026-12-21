@@ -323,6 +323,9 @@
   }
 
   function applyOverviewToUi(overview) {
+    if (overview.plugin && overview.plugin.version) {
+      $("version-badge").textContent = `v${overview.plugin.version}`;
+    }
     renderLiveStatus(overview.liveStatus);
 
     const st = overview.status;
@@ -572,8 +575,98 @@
     $("custom-model-field").classList.toggle("hidden", $("select-model").value !== "__custom__");
   });
 
+  async function checkForUpdate() {
+    const btn = $("btn-check-update");
+    const banner = $("update-banner");
+    const title = $("update-title");
+    const detail = $("update-detail");
+    const applyBtn = $("btn-apply-update");
+
+    btn.disabled = true;
+    btn.textContent = "检查中...";
+    banner.classList.remove("hidden", "has-update");
+    applyBtn.classList.add("hidden");
+    title.textContent = "正在连接 GitHub 检查最新版本...";
+    detail.textContent = "";
+
+    try {
+      const res = await apiFetch("/api/check-update", { method: "GET" });
+      const data = await res.json();
+      if (!data.ok) {
+        title.textContent = "检查更新失败";
+        detail.textContent = data.error || "未知网络错误";
+        return;
+      }
+
+      if (data.hasUpdate) {
+        banner.classList.add("has-update");
+        title.textContent = `发现新版本 v${data.latestVersion}（当前 v${data.currentVersion}）`;
+        const extra = data.latestCommitMessage
+          ? `最新变更（${data.latestCommitSha || "main"}）：${data.latestCommitMessage}`
+          : "点击右侧按钮可一键无损更新，自动保留记忆文件与自定义设置。";
+        detail.textContent = extra;
+        applyBtn.classList.remove("hidden");
+      } else {
+        title.textContent = `当前已是最新版本（v${data.currentVersion}）`;
+        detail.textContent = data.latestCommitSha
+          ? `远程最新提交：${data.latestCommitSha}${data.latestCommitMessage ? ` · ${data.latestCommitMessage}` : ""}`
+          : "无需更新。";
+      }
+    } catch (error) {
+      title.textContent = "检查更新失败";
+      detail.textContent = error.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "检查更新";
+    }
+  }
+
+  async function applyUpdate() {
+    const applyBtn = $("btn-apply-update");
+    const checkBtn = $("btn-check-update");
+    const title = $("update-title");
+    const detail = $("update-detail");
+
+    applyBtn.disabled = true;
+    checkBtn.disabled = true;
+    applyBtn.textContent = "更新中...";
+    title.textContent = "正在从 GitHub 拉取并执行无损更新...";
+    detail.textContent = "更新过程会自动保留你原有的记忆文件和自定义定时/模型配置，请稍候。";
+
+    try {
+      const res = await apiFetch("/api/apply-update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `更新失败 (${res.status})`);
+      }
+
+      $("update-banner").classList.remove("has-update");
+      applyBtn.classList.add("hidden");
+      title.textContent = `已无损更新至 v${data.newVersion}（原 v${data.previousVersion}）`;
+      detail.textContent = "原有记忆与自定义设置已完整保留；后台服务约 10 秒内自动重载，点击刷新即可加载最新界面。";
+      $("version-badge").textContent = `v${data.newVersion}`;
+      setTimeout(() => loadOverview(false), 3000);
+    } catch (error) {
+      title.textContent = "一键更新失败";
+      detail.textContent = error.message;
+    } finally {
+      applyBtn.disabled = false;
+      checkBtn.disabled = false;
+      applyBtn.textContent = "一键无损更新";
+    }
+  }
+
   $("btn-save-schedule").addEventListener("click", saveSchedule);
   $("btn-refresh").addEventListener("click", () => loadOverview(true));
+  $("btn-check-update").addEventListener("click", checkForUpdate);
+  $("btn-apply-update").addEventListener("click", applyUpdate);
+  $("btn-close-update").addEventListener("click", () => {
+    $("update-banner").classList.add("hidden");
+  });
 
   $("memory-select").addEventListener("change", (ev) => loadMemoryFile(ev.target.value));
   $("btn-reload-file").addEventListener("click", () => loadMemoryFile(state.currentFileKey));

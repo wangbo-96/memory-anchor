@@ -107,6 +107,37 @@ node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-aut
 - **查看状态**：
   `node ~/.gemini/config/plugins/memory-anchor/scripts/memory_helper.mjs status`
 
+---
+
+## 其他电脑如何无损更新版本
+
+所有更新方式都会**自动保留原有记忆文件（`~/.gemini/memories/`）和该电脑已自定义的定时、免打扰、模型与策略设置**，不会重置你的个性化配置，也无需重新开启已经启用过的定时开关。
+
+### 方式一：在侧边栏里一键检查并更新（推荐）
+打开右侧 **Memory Anchor** 侧边栏，点右上角的 **检查更新**；检测到 GitHub 有新版本后，直接点 **一键无损更新** 即可。
+
+### 方式二：一句话让 Antigravity 自动更新
+在对话框直接发送：
+> 请帮我把 memory-anchor 更新到 GitHub 最新版本：https://github.com/wangbo-96/memory-anchor
+
+### 方式三：终端两行无损更新
+- 已克隆过仓库的电脑：
+  ```bash
+  cd memory-anchor
+  git pull origin main
+  node scripts/deploy.mjs
+  ```
+- 未保留源码目录的电脑（macOS / Linux）：
+  ```bash
+  git clone --depth 1 https://github.com/wangbo-96/memory-anchor.git /tmp/memory-anchor-up && node /tmp/memory-anchor-up/scripts/deploy.mjs
+  ```
+- 未保留源码目录的电脑（Windows PowerShell）：
+  ```powershell
+  $up = Join-Path $env:TEMP "memory-anchor-up"; if (Test-Path $up) { Remove-Item -Recurse -Force $up }; git clone --depth 1 https://github.com/wangbo-96/memory-anchor.git $up; node "$up\scripts\deploy.mjs"
+  ```
+
+*(如果确实想清空自定义定时设置恢复出厂默认值，在 `deploy.mjs` 后加上 `--reset-defaults` 即可。)*
+
 ## 校验插件包
 
 ```bash

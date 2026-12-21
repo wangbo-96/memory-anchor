@@ -13,9 +13,24 @@
       <div class="title-row">
         <div class="title-group">
           <h1 class="title">Memory Anchor</h1>
-          <span class="subtitle">长期记忆与定时任务中心</span>
+          <span id="version-badge" class="version-pill">v-</span>
         </div>
-        <button type="button" id="btn-refresh" class="ghost-btn" title="刷新最新状态">刷新</button>
+        <div class="header-actions">
+          <button type="button" id="btn-check-update" class="ghost-btn" title="检查 GitHub 是否有新版本">检查更新</button>
+          <button type="button" id="btn-refresh" class="ghost-btn" title="刷新最新状态">刷新</button>
+        </div>
+      </div>
+
+      <!-- 版本更新提示条（点击“检查更新”后按需显示） -->
+      <div id="update-banner" class="update-banner hidden">
+        <div class="update-info">
+          <div id="update-title" class="update-title"></div>
+          <div id="update-detail" class="update-detail"></div>
+        </div>
+        <div class="update-actions">
+          <button type="button" id="btn-apply-update" class="primary-btn sm hidden">一键无损更新</button>
+          <button type="button" id="btn-close-update" class="ghost-btn sm" title="关闭提示">关闭</button>
+        </div>
       </div>
 
       <nav class="tabs" role="tablist" aria-label="功能分区">

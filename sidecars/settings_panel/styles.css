@@ -89,6 +89,69 @@ body {
   font-size: 12px;
 }
 
+.version-pill {
+  font-family: var(--ma-mono);
+  font-size: 11px;
+  color: var(--ma-muted);
+  background: var(--ma-subtle);
+  border: 1px solid var(--ma-border);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  background: var(--ma-card);
+  border: 1px solid var(--ma-border);
+  border-radius: 8px;
+}
+
+.update-banner.has-update {
+  border-color: color-mix(in srgb, var(--ma-primary) 55%, transparent);
+  background: color-mix(in srgb, var(--ma-primary) 7%, var(--ma-card));
+}
+
+.update-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.update-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.update-detail {
+  font-size: 11px;
+  color: var(--ma-muted);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+.update-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.primary-btn.sm,
+.ghost-btn.sm {
+  padding: 4px 9px;
+  font-size: 11px;
+}
+
 .tabs {
   display: flex;
   gap: 16px;

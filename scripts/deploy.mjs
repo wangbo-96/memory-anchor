@@ -1,27 +1,29 @@
 /**
- * memory-anchor 跨平台一键部署脚本（Windows / macOS / Linux 通用）。
+ * memory-anchor 跨平台一键安装与无损更新脚本（Windows / macOS / Linux 通用）。
  *
- * 在任意一台安装了 Antigravity 和 Node.js 的电脑上执行即可完成：
+ * 在任意一台安装了 Antigravity 和 Node.js 的电脑上执行即可完成安装或升级：
  * 1. 将插件文件复制到全局插件目录 ~/.gemini/config/plugins/memory-anchor/（已在该目录时跳过自复制）。
  * 2. 初始化全局长期记忆目录 ~/.gemini/memories/（已有记忆文件绝不覆盖）。
- * 3. 自动识别本机真实用户目录和 IANA 时区，生成专属的定时整理任务配置
- *    ~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json
- *    默认夜间 21:00 到次日 8:00 不自动运行（仅 8:00-20:00 每小时整点巡检），
- *    且遵循 Antigravity 安全规范，不修改 config.json。
- * 4. 在独立临时目录跑一遍端到端自检，确认启动钩子、结束钩子和密钥脱敏全部正常。
+ * 3. 生成或无损更新定时整理配置 ~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json：
+ *    - 首次安装：默认夜间 21:00 到次日 8:00 免打扰（8:00-20:00 每小时整点），自动检测本机时区；
+ *    - 已有配置升级：自动保留本机原有的频率、免打扰时段、时区、模型与策略参数，仅平滑升级脚本结构；
+ *    - 绝不修改 config.json，严格遵守 Antigravity 权限模型。
+ * 4. 在独立临时目录跑一遍端到端自检，确认启动钩子、结束钩子、门卫脚本和密钥脱敏全部正常。
  *
  * 常用选项：
- *   --quiet-hours "21-8"        设置夜间免打扰时段（默认 21-8，即 21:00 到次日 8:00 不运行；传 off 表示全天运行）
+ *   --quiet-hours "21-8"        设置夜间免打扰时段（默认 21-8；传 off 表示全天运行）
  *   --active-hours "8-20"       直接设置允许自动运行的小时段（如 8-20、9-22）
  *   --cadence "hourly"          设置运行频率（hourly / every_2h / every_4h / daily）
  *   --cron "0 8-20 * * *"       直接自定义完整 5 段 cron 表达式（优先级最高）
  *   --model "flash"             指定整理模型（default / flash_lite / flash / pro 或自定义模型名）
  *   --idle-minutes 15           会话闲置多少分钟后再整理（默认 15）
  *   --max-sessions 10           单次最多整理多少场会话（默认 10）
- *   --reuse-conversation        每次后台整理复用同一个整理会话（默认每次新开）
+ *   --reuse-conversation        开启复用同一个整理会话
+ *   --no-reuse-conversation     关闭复用（恢复每次新建独立整理会话）
  *   --tz "Asia/Shanghai"        指定 IANA 时区（默认自动检测本机时区）
+ *   --reset-defaults            忽略已有定时配置，重置为默认排期与策略
  *   --setup-automation-only     仅初始化记忆库并更新定时任务（适用于已装好插件、只改定时配置的场景）
- *   --skip-automation           仅安装插件与初始化记忆库，不创建定时任务
+ *   --skip-automation           仅安装插件与初始化记忆库，不改动定时任务
  *   --skip-selftest             跳过部署后的临时自检
  */
 
@@ -39,6 +41,7 @@ import {
   CONSOLIDATOR_SIDECAR_ID,
   PLUGIN_NAME,
   detectLocalTimezone,
+  parseCurrentSchedule,
   resolveScheduleConfig,
   writeAutomationConfig,
 } from "./schedule_config.mjs";
@@ -46,17 +49,11 @@ import {
 // 复制插件文件时跳过仓库管理文件，只保留插件运行与文档所需内容
 const EXCLUDED_NAMES = new Set([".git", ".github", "node_modules", ".DS_Store", "Thumbs.db"]);
 
-/**
- * 解析本脚本所在目录对应的插件根目录。
- */
 function getSourcePluginRoot() {
   const currentFile = fileURLToPath(import.meta.url);
   return path.resolve(path.dirname(currentFile), "..");
 }
 
-/**
- * 递归复制插件目录到目标安装位置。
- */
 function copyPluginTree(sourceDir, targetDir) {
   fs.mkdirSync(targetDir, { recursive: true });
   const entries = fs.readdirSync(sourceDir, { withFileTypes: true });
@@ -76,9 +73,6 @@ function copyPluginTree(sourceDir, targetDir) {
   }
 }
 
-/**
- * 判断两个路径是否指向同一目录（兼容 Windows 大小写不敏感）。
- */
 function isSameDirectory(pathA, pathB) {
   const normA = path.resolve(pathA);
   const normB = path.resolve(pathB);
@@ -89,7 +83,71 @@ function isSameDirectory(pathA, pathB) {
 }
 
 /**
- * 在独立临时目录执行端到端自检，验证钩子与脱敏流程在当前机器上可用。
+ * 合并“本机已有定时配置”与“本次命令行显式传入的参数”，实现无损升级。
+ */
+function mergeScheduleAndStrategy(options, existing) {
+  const keepExisting = existing.exists && !options.resetDefaults;
+  const hasScheduleOverride = Boolean(
+    options.cron || options.cadence || options.quietHours || options.activeHours
+  );
+
+  let scheduleInput;
+  if (hasScheduleOverride || !keepExisting) {
+    scheduleInput = {
+      cron: options.cron,
+      cadence: options.cadence,
+      quietHours: options.quietHours,
+      activeHours: options.activeHours,
+    };
+  } else if (existing.cadence === "custom") {
+    scheduleInput = { cron: existing.cronExpr };
+  } else if (existing.cadence === "daily") {
+    scheduleInput = {
+      cadence: "daily",
+      dailyHour: existing.dailyHour,
+      dailyMinute: existing.dailyMinute,
+    };
+  } else {
+    scheduleInput = {
+      cadence: existing.cadence || "hourly",
+      quietHours: existing.quietEnabled ? `${existing.quietStart}-${existing.quietEnd}` : "off",
+    };
+  }
+
+  const timeZone = options.tz || (keepExisting ? existing.timeZone : "") || detectLocalTimezone();
+
+  const strategyInput = {
+    model: options.modelProvided ? options.model : keepExisting ? existing.model : "",
+    idleMinutes:
+      options.idleMinutes !== undefined
+        ? options.idleMinutes
+        : keepExisting
+          ? existing.idleMinutes
+          : undefined,
+    maxSessions:
+      options.maxSessions !== undefined
+        ? options.maxSessions
+        : keepExisting
+          ? existing.maxSessions
+          : undefined,
+    reuseConversation:
+      options.reuseConversation !== undefined
+        ? options.reuseConversation
+        : keepExisting
+          ? existing.reuseConversation
+          : false,
+  };
+
+  return {
+    scheduleInfo: resolveScheduleConfig(scheduleInput),
+    timeZone,
+    strategyInput,
+    preservedExistingConfig: keepExisting && !hasScheduleOverride,
+  };
+}
+
+/**
+ * 在独立临时目录执行端到端自检，验证钩子、门卫脚本与脱敏流程在当前机器上可用。
  */
 function runSelfTest(installedPluginDir) {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "memory-anchor-selftest-"));
@@ -154,12 +212,11 @@ function runSelfTest(installedPluginDir) {
     }
 
     const gatePath = path.join(installedPluginDir, "scripts", "consolidation_gate.mjs");
-    // 门卫有任务路径测试（--dry-run，不启动真实对话）
-    const gateOpenRes = spawnSync(
-      process.execPath,
-      [gatePath, "--force", "--dry-run"],
-      { cwd: installedPluginDir, env, encoding: "utf8" }
-    );
+    const gateOpenRes = spawnSync(process.execPath, [gatePath, "--force", "--dry-run"], {
+      cwd: installedPluginDir,
+      env,
+      encoding: "utf8",
+    });
     if (gateOpenRes.status !== 0) {
       throw new Error(`gate 放行自检失败: ${gateOpenRes.stderr || gateOpenRes.stdout}`);
     }
@@ -199,12 +256,11 @@ function runSelfTest(installedPluginDir) {
       throw new Error(`complete 自检失败: ${compRes.stderr || compRes.stdout}`);
     }
 
-    // 门卫无任务拦截测试：队列清空后应直接跳过，不启动会话
-    const gateSkipRes = spawnSync(
-      process.execPath,
-      [gatePath, "--force", "--dry-run"],
-      { cwd: installedPluginDir, env, encoding: "utf8" }
-    );
+    const gateSkipRes = spawnSync(process.execPath, [gatePath, "--force", "--dry-run"], {
+      cwd: installedPluginDir,
+      env,
+      encoding: "utf8",
+    });
     if (gateSkipRes.status !== 0) {
       throw new Error(`gate 跳过自检失败: ${gateSkipRes.stderr || gateSkipRes.stdout}`);
     }
@@ -225,10 +281,12 @@ function parseDeployArgs(argv) {
     quietHours: "",
     activeHours: "",
     model: "",
+    modelProvided: false,
     idleMinutes: undefined,
     maxSessions: undefined,
-    reuseConversation: false,
+    reuseConversation: undefined,
     tz: "",
+    resetDefaults: false,
     setupAutomationOnly: false,
     skipAutomation: false,
     skipSelfTest: false,
@@ -242,8 +300,12 @@ function parseDeployArgs(argv) {
       options.skipAutomation = true;
     } else if (arg === "--skip-selftest") {
       options.skipSelfTest = true;
+    } else if (arg === "--reset-defaults") {
+      options.resetDefaults = true;
     } else if (arg === "--reuse-conversation") {
       options.reuseConversation = true;
+    } else if (arg === "--no-reuse-conversation") {
+      options.reuseConversation = false;
     } else if (arg === "--cron" && argv[i + 1] !== undefined) {
       options.cron = String(argv[i + 1]);
       i += 1;
@@ -258,6 +320,7 @@ function parseDeployArgs(argv) {
       i += 1;
     } else if (arg === "--model" && argv[i + 1] !== undefined) {
       options.model = String(argv[i + 1]);
+      options.modelProvided = true;
       i += 1;
     } else if (arg === "--idle-minutes" && argv[i + 1] !== undefined) {
       options.idleMinutes = Number(argv[i + 1]);
@@ -276,7 +339,10 @@ function parseDeployArgs(argv) {
 function main() {
   const options = parseDeployArgs(process.argv.slice(2));
   const sourcePluginRoot = getSourcePluginRoot();
-  const configDir = path.join(os.homedir(), ".gemini", "config");
+  const customConfigDir = (process.env.ANTIGRAVITY_CONFIG_DIR || "").trim();
+  const configDir = customConfigDir
+    ? path.resolve(customConfigDir)
+    : path.join(os.homedir(), ".gemini", "config");
   const installedPluginDir = path.join(configDir, "plugins", PLUGIN_NAME);
   const memoryRoot = getMemoryRoot();
 
@@ -291,21 +357,18 @@ function main() {
   ensureMemoryVaultInitialized(memoryRoot);
 
   let automationResult = null;
+  let preservedExistingConfig = false;
   if (!options.skipAutomation) {
-    const timeZone = options.tz || detectLocalTimezone();
-    const scheduleInfo = resolveScheduleConfig(options);
+    const existing = parseCurrentSchedule(configDir, memoryRoot);
+    const merged = mergeScheduleAndStrategy(options, existing);
+    preservedExistingConfig = merged.preservedExistingConfig;
     automationResult = writeAutomationConfig(
       configDir,
       installedPluginDir,
       memoryRoot,
-      scheduleInfo,
-      timeZone,
-      {
-        model: options.model,
-        idleMinutes: options.idleMinutes,
-        maxSessions: options.maxSessions,
-        reuseConversation: options.reuseConversation,
-      }
+      merged.scheduleInfo,
+      merged.timeZone,
+      merged.strategyInput
     );
   }
 
@@ -324,12 +387,14 @@ function main() {
       pluginDir: installedPluginDir,
       pluginCopied: pluginInstalled,
       memoryRoot,
+      preservedExistingConfig,
       automation: automationResult
         ? {
             sidecarId: CONSOLIDATOR_SIDECAR_ID,
             sidecarPath: automationResult.sidecarPath,
             schedule: automationResult.scheduleString,
             scheduleSummary: automationResult.summaryLabel,
+            strategy: automationResult.strategy,
             note: "首次创建定时任务默认处于停用（DISABLED）状态，请在 Antigravity 中点击启用卡片或前往 Automations 面板手动启用；若此前已启用，更新配置后会自动按新排期重载。",
           }
         : null,
