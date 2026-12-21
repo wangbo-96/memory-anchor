@@ -36,7 +36,7 @@
    ```
    - 该脚本会自动把插件安装到全局目录 `~/.gemini/config/plugins/memory-anchor/`；
    - 自动初始化 `~/.gemini/memories/`（绝不覆盖已有记忆文件）；
-   - 自动检测当前电脑的真实用户路径与本地 IANA 时区，生成专属定时整理配置 `~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json`（默认每小时整点检查一次，可通过 `--cron` 和 `--tz` 自定义）；
+   - 自动检测当前电脑的真实用户路径与本地 IANA 时区，生成专属定时整理配置 `~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json`（默认 **21:00-08:00 夜间免打扰**，仅在每天 `8:00-20:00` 整点检查一次；可通过 `--quiet-hours`、`--active-hours`、`--cron` 和 `--tz` 随时自定义）；
    - 在临时目录执行端到端自检，验证钩子和脱敏流程正常运行。
    - 如已通过 `agy plugin install` 装好插件，也可直接运行：
      `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only`
@@ -66,12 +66,17 @@ node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-aut
 
 部署完成后，在 Antigravity 的 **Automations** 面板找到 **`长期记忆自动整理（Memory Anchor）`** 并开启开关即可。
 
-### 常用部署参数
+### 常用部署参数（支持随时手动调整夜间免打扰）
 
-- 自定义定时周期（例如每天 23:00）：
-  `node scripts/deploy.mjs --cron "0 23 * * *"`
+- 修改夜间免打扰时段（默认 `21-8`，即 21:00 到次日 8:00 不自动运行；传 `off` 可切回全天运行）：
+  `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --quiet-hours "23-8"`
+- 直接指定允许自动运行的白天小时段（例如每天 9:00-22:00 整点运行）：
+  `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --active-hours "9-22"`
+- 直接自定义完整 5 段 cron 表达式（优先级最高，例如每天 20:00 运行一次）：
+  `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --cron "0 20 * * *"`
 - 手动指定 IANA 时区：
   `node scripts/deploy.mjs --tz "Asia/Shanghai"`
+- 也可以直接在 Antigravity 的 **Automations** 面板中打开 **`长期记忆自动整理（Memory Anchor）`**，或手动编辑 `~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json` 第一条 `args` 里的 cron 表达式来修改时段。
 - 只装插件、不创建定时任务（纯手动整理模式）：
   `node scripts/deploy.mjs --skip-automation`
 

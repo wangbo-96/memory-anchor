@@ -1,18 +1,21 @@
 /**
  * memory-anchor 跨平台一键部署脚本（Windows / macOS / Linux 通用）。
  *
- * 在任意一台安装了 Antigravity 和 Node.js 的新电脑上执行即可完成：
+ * 在任意一台安装了 Antigravity 和 Node.js 的电脑上执行即可完成：
  * 1. 将插件文件复制到全局插件目录 ~/.gemini/config/plugins/memory-anchor/（已在该目录时跳过自复制）。
  * 2. 初始化全局长期记忆目录 ~/.gemini/memories/（已有记忆文件绝不覆盖）。
  * 3. 自动识别本机真实用户目录和 IANA 时区，生成专属的定时整理任务配置
  *    ~/.gemini/config/sidecars/memory-anchor-consolidator/sidecar.json
- *    （注意：遵循 Antigravity 安全规范，不修改 config.json，定时任务默认停用待用户启用）。
+ *    默认夜间 21:00 到次日 8:00 不自动运行（仅 8:00-20:00 每小时整点巡检），
+ *    且遵循 Antigravity 安全规范，不修改 config.json。
  * 4. 在独立临时目录跑一遍端到端自检，确认启动钩子、结束钩子和密钥脱敏全部正常。
  *
  * 常用选项：
- *   --cron "0 * * * *"          自定义 cron 表达式（默认每小时整点）
+ *   --quiet-hours "21-8"        设置夜间免打扰时段（默认 21-8，即 21:00 到次日 8:00 不运行；传 off 表示全天运行）
+ *   --active-hours "8-20"       直接设置允许自动运行的小时段（如 8-20、9-22）
+ *   --cron "0 8-20 * * *"       直接自定义完整 5 段 cron 表达式（优先级最高）
  *   --tz "Asia/Shanghai"        指定 IANA 时区（默认自动检测本机时区）
- *   --setup-automation-only     仅初始化记忆库并生成定时任务（适用于已用 agy plugin install 装好插件的场景）
+ *   --setup-automation-only     仅初始化记忆库并更新定时任务（适用于已装好插件、只改定时配置的场景）
  *   --skip-automation           仅安装插件与初始化记忆库，不创建定时任务
  *   --skip-selftest             跳过部署后的临时自检
  */
@@ -31,6 +34,9 @@ import {
 
 const PLUGIN_NAME = "memory-anchor";
 const SIDECAR_ID = "memory-anchor-consolidator";
+
+// 默认夜间免打扰时段：21:00 到次日 8:00 不自动运行（即 8:00-20:00 每小时整点巡检）
+const DEFAULT_QUIET_HOURS = "21-8";
 
 // 复制插件文件时跳过仓库管理文件，只保留插件运行与文档所需内容
 const EXCLUDED_NAMES = new Set([".git", ".github", "node_modules", ".DS_Store", "Thumbs.db"]);
@@ -56,6 +62,165 @@ function detectLocalTimezone() {
     // 忽略检测异常
   }
   return "UTC";
+}
+
+/**
+ * 把升序排列的小时数组（0-23）压缩为标准 cron 小时字段，例如 [8..20] -> "8-20"。
+ */
+function formatCronHours(hours) {
+  if (hours.length === 0) {
+    throw new Error("可用运行小时为空，请检查 --quiet-hours 或 --active-hours 参数");
+  }
+  if (hours.length === 24) {
+    return "*";
+  }
+
+  const ranges = [];
+  let rangeStart = hours[0];
+  let rangeEnd = hours[0];
+
+  for (let i = 1; i < hours.length; i += 1) {
+    const current = hours[i];
+    if (current === rangeEnd + 1) {
+      rangeEnd = current;
+    } else {
+      ranges.push(rangeStart === rangeEnd ? `${rangeStart}` : `${rangeStart}-${rangeEnd}`);
+      rangeStart = current;
+      rangeEnd = current;
+    }
+  }
+  ranges.push(rangeStart === rangeEnd ? `${rangeStart}` : `${rangeStart}-${rangeEnd}`);
+  return ranges.join(",");
+}
+
+/**
+ * 将免打扰时段（如 "21-8" 表示 21:00 到次日 8:00 休息）换算为 cron 的允许运行小时字段。
+ * 传入 "off" 或 "none" 时返回 "*"（全天 24 小时运行）。
+ */
+function buildCronHoursFromQuietHours(quietHoursText) {
+  const raw = String(quietHoursText || "").trim().toLowerCase();
+  if (raw === "off" || raw === "none" || raw === "false") {
+    return { cronHours: "*", summaryLabel: "全天每小时整点运行（无夜间免打扰）" };
+  }
+
+  const match = raw.match(/^(\d{1,2})\s*-\s*(\d{1,2})$/);
+  if (!match) {
+    throw new Error(`--quiet-hours 格式无效: "${quietHoursText}"，示例：21-8 或 23-8 或 off`);
+  }
+
+  let start = Number(match[1]);
+  let end = Number(match[2]);
+  if (start === 24) {
+    start = 0;
+  }
+  if (end === 24) {
+    end = 0;
+  }
+  if (start < 0 || start > 23 || end < 0 || end > 23) {
+    throw new Error(`--quiet-hours 小时必须在 0-24 之间: "${quietHoursText}"`);
+  }
+  if (start === end) {
+    throw new Error(
+      `--quiet-hours 起止小时不能相同: "${quietHoursText}"（若需全天运行请使用 --quiet-hours off）`
+    );
+  }
+
+  // 区间语义为左闭右开 [start, end)：例如 21-8 表示 21:00-07:59 休息，08:00 恢复运行
+  const activeHours = [];
+  for (let hour = 0; hour < 24; hour += 1) {
+    let isQuiet = false;
+    if (start < end) {
+      isQuiet = hour >= start && hour < end;
+    } else {
+      isQuiet = hour >= start || hour < end;
+    }
+    if (!isQuiet) {
+      activeHours.push(hour);
+    }
+  }
+
+  const cronHours = formatCronHours(activeHours);
+  const startLabel = String(start).padStart(2, "0") + ":00";
+  const endLabel = String(end).padStart(2, "0") + ":00";
+  return {
+    cronHours,
+    summaryLabel: `${startLabel}-${endLabel} 夜间休息（仅在小时段 ${cronHours} 整点运行）`,
+  };
+}
+
+/**
+ * 校验并规范化用户直接传入的允许运行小时段（如 "8-20"、"9-12,14-21" 或 "*"）。
+ */
+function normalizeActiveHours(activeHoursText) {
+  const raw = String(activeHoursText || "").trim();
+  if (raw === "*") {
+    return { cronHours: "*", summaryLabel: "全天每小时整点运行" };
+  }
+
+  const parts = raw.split(",");
+  const hourSet = new Set();
+  for (const part of parts) {
+    const piece = part.trim();
+    const rangeMatch = piece.match(/^(\d{1,2})\s*-\s*(\d{1,2})$/);
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      if (start < 0 || start > 23 || end < 0 || end > 23 || start > end) {
+        throw new Error(`--active-hours 范围无效: "${piece}"，应为 0-23 且起始不大于结束`);
+      }
+      for (let h = start; h <= end; h += 1) {
+        hourSet.add(h);
+      }
+      continue;
+    }
+
+    const singleMatch = piece.match(/^(\d{1,2})$/);
+    if (singleMatch) {
+      const hour = Number(singleMatch[1]);
+      if (hour < 0 || hour > 23) {
+        throw new Error(`--active-hours 小时超出 0-23: "${piece}"`);
+      }
+      hourSet.add(hour);
+      continue;
+    }
+
+    throw new Error(`--active-hours 格式无效: "${activeHoursText}"，示例：8-20 或 9-12,14-20`);
+  }
+
+  const sortedHours = Array.from(hourSet).sort((a, b) => a - b);
+  const cronHours = formatCronHours(sortedHours);
+  return {
+    cronHours,
+    summaryLabel: `仅在小时段 ${cronHours} 整点运行`,
+  };
+}
+
+/**
+ * 根据命令行选项计算最终 cron 表达式与人类可读说明。
+ * 优先级：--cron > --active-hours > --quiet-hours（默认 21-8）。
+ */
+function resolveScheduleConfig(options) {
+  if (options.cron) {
+    return {
+      cronExpr: options.cron,
+      summaryLabel: `自定义 cron（${options.cron}）`,
+    };
+  }
+
+  if (options.activeHours) {
+    const resolved = normalizeActiveHours(options.activeHours);
+    return {
+      cronExpr: `0 ${resolved.cronHours} * * *`,
+      summaryLabel: resolved.summaryLabel,
+    };
+  }
+
+  const quietSpec = options.quietHours || DEFAULT_QUIET_HOURS;
+  const resolved = buildCronHoursFromQuietHours(quietSpec);
+  return {
+    cronExpr: `0 ${resolved.cronHours} * * *`,
+    summaryLabel: resolved.summaryLabel,
+  };
 }
 
 /**
@@ -95,7 +260,7 @@ function isSameDirectory(pathA, pathB) {
 /**
  * 按本机真实绝对路径生成定时自动整理配置（sidecar.json）。
  */
-function writeAutomationConfig(configDir, installedPluginDir, memoryRoot, cronExpr, timeZone) {
+function writeAutomationConfig(configDir, installedPluginDir, memoryRoot, scheduleInfo, timeZone) {
   const sidecarDir = path.join(configDir, "sidecars", SIDECAR_ID);
   const sidecarPath = path.join(sidecarDir, "sidecar.json");
 
@@ -106,6 +271,7 @@ function writeAutomationConfig(configDir, installedPluginDir, memoryRoot, cronEx
 
   // 如果路径包含空格则自动加双引号，避免不同终端下参数被截断
   const helperArg = helperScript.includes(" ") ? `"${helperScript}"` : helperScript;
+  const cronExpr = scheduleInfo.cronExpr;
   const scheduleString =
     cronExpr.startsWith("CRON_TZ=") || cronExpr.startsWith("TZ=")
       ? cronExpr
@@ -124,7 +290,7 @@ function writeAutomationConfig(configDir, installedPluginDir, memoryRoot, cronEx
     args: [scheduleString, "agentapi", "new-conversation", "--", promptText],
     restart_policy: "always",
     display_name: "长期记忆自动整理（Memory Anchor）",
-    description: `仿 Codex 长期记忆整理：按 ${timeZone} 时区（${cronExpr}）自动检查待整理会话队列，对闲置超过 15 分钟的新对话执行两步脱敏提取、去重合并并更新全局摘要；无新对话时直接跳过。`,
+    description: `仿 Codex 长期记忆整理：按 ${timeZone} 时区执行，${scheduleInfo.summaryLabel}（cron: ${cronExpr}），仅整理闲置超过 15 分钟的新对话，无新对话时直接跳过；可随时手动调整运行时段。`,
     agent_permissions: {
       access_grants: [
         `command(node ${helperArg})`,
@@ -136,7 +302,7 @@ function writeAutomationConfig(configDir, installedPluginDir, memoryRoot, cronEx
   };
 
   writeJsonAtomic(sidecarPath, sidecarConfig);
-  return { sidecarPath, scheduleString };
+  return { sidecarPath, scheduleString, summaryLabel: scheduleInfo.summaryLabel };
 }
 
 /**
@@ -245,7 +411,9 @@ function runSelfTest(installedPluginDir) {
 
 function parseDeployArgs(argv) {
   const options = {
-    cron: "0 * * * *",
+    cron: "",
+    quietHours: "",
+    activeHours: "",
     tz: "",
     setupAutomationOnly: false,
     skipAutomation: false,
@@ -262,6 +430,12 @@ function parseDeployArgs(argv) {
       options.skipSelfTest = true;
     } else if (arg === "--cron" && argv[i + 1] !== undefined) {
       options.cron = String(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--quiet-hours" && argv[i + 1] !== undefined) {
+      options.quietHours = String(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--active-hours" && argv[i + 1] !== undefined) {
+      options.activeHours = String(argv[i + 1]);
       i += 1;
     } else if (arg === "--tz" && argv[i + 1] !== undefined) {
       options.tz = String(argv[i + 1]);
@@ -291,11 +465,12 @@ function main() {
   let automationResult = null;
   if (!options.skipAutomation) {
     const timeZone = options.tz || detectLocalTimezone();
+    const scheduleInfo = resolveScheduleConfig(options);
     automationResult = writeAutomationConfig(
       configDir,
       installedPluginDir,
       memoryRoot,
-      options.cron,
+      scheduleInfo,
       timeZone
     );
   }
@@ -320,7 +495,8 @@ function main() {
             sidecarId: SIDECAR_ID,
             sidecarPath: automationResult.sidecarPath,
             schedule: automationResult.scheduleString,
-            note: "定时任务默认处于停用（DISABLED）状态，请在 Antigravity 中点击启用卡片或前往 Automations 面板手动启用。",
+            scheduleSummary: automationResult.summaryLabel,
+            note: "首次创建定时任务默认处于停用（DISABLED）状态，请在 Antigravity 中点击启用卡片或前往 Automations 面板手动启用；若此前已启用，更新配置后会自动按新排期重载。",
           }
         : null,
       selfTest,
