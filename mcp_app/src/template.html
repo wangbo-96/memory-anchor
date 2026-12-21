@@ -35,7 +35,7 @@
       </div>
 
       <nav class="tabs" role="tablist" aria-label="功能分区">
-        <button type="button" role="tab" class="tab active" data-tab="schedule" aria-selected="true">定时与策略</button>
+        <button type="button" role="tab" class="tab active" data-tab="schedule" aria-selected="true">整理策略</button>
         <button type="button" role="tab" class="tab" data-tab="history" aria-selected="false">整理记录</button>
         <button type="button" role="tab" class="tab" data-tab="memories" aria-selected="false">记忆文件</button>
       </nav>
@@ -78,89 +78,171 @@
           </div>
         </div>
 
-        <!-- 卡片 1：运行频率与夜间免打扰 -->
+        <!-- 卡片 1：触发方式与时机 -->
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">运行频率与夜间免打扰</h2>
-              <p class="card-desc">每次到点先本地零消耗检测是否有待整理会话，没有则直接跳过不建新会话；休息时段彻底不触发。</p>
+              <h2 class="card-title">自动整理触发方式</h2>
+              <p class="card-desc">选择在“每次对话后”用轻快模型自动整理本次对话，或“按时间表”集中批量整理；两种模式平时都零模型消耗。</p>
             </div>
           </div>
 
-          <div class="cadence-bar" role="radiogroup" aria-label="运行频率">
-            <button type="button" class="seg-btn active" data-cadence="hourly">每小时</button>
-            <button type="button" class="seg-btn" data-cadence="every_2h">每 2 小时</button>
-            <button type="button" class="seg-btn" data-cadence="every_4h">每 4 小时</button>
-            <button type="button" class="seg-btn" data-cadence="daily">每天定时</button>
-            <button type="button" class="seg-btn" data-cadence="custom">自定义 Cron</button>
+          <div class="mode-grid" role="radiogroup" aria-label="整理触发方式">
+            <button type="button" class="mode-card" data-trigger-mode="after_chat">
+              <div class="mode-card-top">
+                <span class="mode-card-title">每次对话后自动整理</span>
+                <span class="mode-tag">轻快实时</span>
+              </div>
+              <div class="mode-card-desc">聊完停手一会儿或切到新对话时，后台立刻用轻快模型精准整理刚才那一场。</div>
+            </button>
+            <button type="button" class="mode-card active" data-trigger-mode="scheduled">
+              <div class="mode-card-top">
+                <span class="mode-card-title">按时间表定期批量整理</span>
+                <span class="mode-tag subtle">定时省心</span>
+              </div>
+              <div class="mode-card-desc">按每小时、每几小时或每天固定时刻集中巡检并批量合并多场历史对话。</div>
+            </button>
           </div>
 
-          <!-- 按小时/每几小时模式：夜间免打扰区 -->
-          <div id="section-quiet" class="sub-section">
-            <div class="switch-row">
+          <!-- 模式 A：每次对话后自动整理配置区 -->
+          <div id="mode-panel-after-chat" class="sub-section hidden">
+            <div class="field-row">
+              <label class="field">
+                <span class="field-label">对话停手多久后开始整理</span>
+                <select id="select-debounce">
+                  <option value="30">停手 30 秒（极速整理）</option>
+                  <option value="60">停手 1 分钟（较快整理）</option>
+                  <option value="120" selected>停手 2 分钟（推荐默认）</option>
+                  <option value="300">停手 5 分钟（稳妥缓冲）</option>
+                  <option value="600">停手 10 分钟（宽松缓冲）</option>
+                  <option value="__custom__">自定义秒数...</option>
+                </select>
+              </label>
+              <label class="field hidden" id="custom-debounce-field">
+                <span class="field-label">自定义停手等待（15-3600 秒）</span>
+                <input type="number" id="input-custom-debounce" min="15" max="3600" step="5" value="120">
+              </label>
+            </div>
+
+            <div class="switch-row switch-gap">
               <div>
-                <div class="row-title">开启夜间免打扰</div>
-                <div class="row-desc">关闭后按上方频率全天 24 小时运行</div>
+                <div class="row-title">新开或切换到其他对话时，立即整理上一场</div>
+                <div class="row-desc">不用傻等停手倒计时，一旦开始聊下一场对话就把上一场送去整理（开启多窗口并行聊天时会自动避开仍在运行中的对话）</div>
               </div>
-              <label class="switch" aria-label="开启夜间免打扰">
-                <input type="checkbox" id="quiet-enabled" checked>
+              <label class="switch" aria-label="切换新对话时立即整理上一场">
+                <input type="checkbox" id="switch-trigger-on-switch" checked>
                 <span class="slider"></span>
               </label>
             </div>
 
-            <div id="quiet-controls" class="field-row">
+            <div class="switch-row switch-gap">
+              <div>
+                <div class="row-title">夜间免打扰时段内暂停自动整理</div>
+                <div class="row-desc">默认关闭（半夜聊天后也会顺手整理）；开启后在休息时段内暂缓触发，次日恢复后自动补齐</div>
+              </div>
+              <label class="switch" aria-label="夜间免打扰时段内暂停自动整理">
+                <input type="checkbox" id="switch-respect-quiet">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div id="after-chat-quiet-controls" class="field-row hidden">
               <label class="field">
-                <span class="field-label">开始休息</span>
-                <select id="quiet-start"></select>
+                <span class="field-label">暂停开始</span>
+                <select id="after-quiet-start"></select>
               </label>
               <span class="range-sep">至次日 / 当日</span>
               <label class="field">
                 <span class="field-label">恢复运行</span>
-                <select id="quiet-end"></select>
+                <select id="after-quiet-end"></select>
               </label>
             </div>
 
-            <div class="preset-row">
-              <span class="preset-label">快捷预设：</span>
-              <button type="button" class="chip" data-preset="21-8">21:00 - 08:00</button>
-              <button type="button" class="chip" data-preset="23-8">23:00 - 08:00</button>
-              <button type="button" class="chip" data-preset="22-7">22:00 - 07:00</button>
-              <button type="button" class="chip" data-preset="off">全天运行</button>
+            <div class="timeline-box">
+              <div class="timeline-head">
+                <span class="timeline-title">实时整理触发规则预览</span>
+              </div>
+              <div id="after-chat-preview" class="code-line"></div>
             </div>
           </div>
 
-          <!-- 每天固定时间模式 -->
-          <div id="section-daily" class="sub-section hidden">
-            <div class="field-row">
+          <!-- 模式 B：按时间表定期批量整理配置区 -->
+          <div id="mode-panel-scheduled" class="sub-section">
+            <div class="cadence-bar" role="radiogroup" aria-label="运行频率">
+              <button type="button" class="seg-btn active" data-cadence="hourly">每小时</button>
+              <button type="button" class="seg-btn" data-cadence="every_2h">每 2 小时</button>
+              <button type="button" class="seg-btn" data-cadence="every_4h">每 4 小时</button>
+              <button type="button" class="seg-btn" data-cadence="daily">每天定时</button>
+              <button type="button" class="seg-btn" data-cadence="custom">自定义 Cron</button>
+            </div>
+
+            <!-- 按小时/每几小时模式：夜间免打扰区 -->
+            <div id="section-quiet" class="sub-section">
+              <div class="switch-row">
+                <div>
+                  <div class="row-title">开启夜间免打扰</div>
+                  <div class="row-desc">关闭后按上方频率全天 24 小时运行</div>
+                </div>
+                <label class="switch" aria-label="开启夜间免打扰">
+                  <input type="checkbox" id="quiet-enabled" checked>
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div id="quiet-controls" class="field-row">
+                <label class="field">
+                  <span class="field-label">开始休息</span>
+                  <select id="quiet-start"></select>
+                </label>
+                <span class="range-sep">至次日 / 当日</span>
+                <label class="field">
+                  <span class="field-label">恢复运行</span>
+                  <select id="quiet-end"></select>
+                </label>
+              </div>
+
+              <div class="preset-row">
+                <span class="preset-label">快捷预设：</span>
+                <button type="button" class="chip" data-preset="21-8">21:00 - 08:00</button>
+                <button type="button" class="chip" data-preset="23-8">23:00 - 08:00</button>
+                <button type="button" class="chip" data-preset="22-7">22:00 - 07:00</button>
+                <button type="button" class="chip" data-preset="off">全天运行</button>
+              </div>
+            </div>
+
+            <!-- 每天固定时间模式 -->
+            <div id="section-daily" class="sub-section hidden">
+              <div class="field-row">
+                <label class="field">
+                  <span class="field-label">每天运行小时</span>
+                  <select id="daily-hour"></select>
+                </label>
+                <label class="field">
+                  <span class="field-label">分钟</span>
+                  <select id="daily-minute"></select>
+                </label>
+              </div>
+            </div>
+
+            <!-- 自定义 Cron 模式 -->
+            <div id="section-custom" class="sub-section hidden">
               <label class="field">
-                <span class="field-label">每天运行小时</span>
-                <select id="daily-hour"></select>
-              </label>
-              <label class="field">
-                <span class="field-label">分钟</span>
-                <select id="daily-minute"></select>
+                <span class="field-label">自定义 5 段 Cron 表达式（分 时 日 月 周）</span>
+                <input type="text" id="input-cron" placeholder="例如 0 8-20 * * *">
               </label>
             </div>
-          </div>
 
-          <!-- 自定义 Cron 模式 -->
-          <div id="section-custom" class="sub-section hidden">
-            <label class="field">
-              <span class="field-label">自定义 5 段 Cron 表达式（分 时 日 月 周）</span>
-              <input type="text" id="input-cron" placeholder="例如 0 8-20 * * *">
-            </label>
-          </div>
-
-          <div class="timeline-box">
-            <div class="timeline-head">
-              <span class="timeline-title">24 小时自动整理预览</span>
-              <span class="legend">
-                <span class="dot active"></span>会运行
-                <span class="dot quiet"></span>不运行
-              </span>
+            <div class="timeline-box">
+              <div class="timeline-head">
+                <span class="timeline-title">24 小时自动整理预览</span>
+                <span class="legend">
+                  <span class="dot active"></span>会运行
+                  <span class="dot quiet"></span>不运行
+                </span>
+              </div>
+              <div id="hour-strip" class="hour-strip" aria-label="24小时运行分布"></div>
+              <div id="schedule-preview" class="code-line"></div>
             </div>
-            <div id="hour-strip" class="hour-strip" aria-label="24小时运行分布"></div>
-            <div id="schedule-preview" class="code-line"></div>
           </div>
         </div>
 
@@ -169,7 +251,7 @@
           <div class="card-head">
             <div>
               <h2 class="card-title">整理模型与执行策略</h2>
-              <p class="card-desc">定时整理已内置在 Memory Anchor 插件中（不占用左侧 Automations 列表），启停总开关随插件本身控制。</p>
+              <p class="card-desc">后台整理已内置在 Memory Anchor 插件中（不占用左侧 Automations 列表），启停总开关随插件本身控制。</p>
             </div>
           </div>
 
@@ -190,7 +272,7 @@
             </label>
             <label class="field hidden" id="custom-model-field">
               <span class="field-label">自定义模型 ID</span>
-              <input type="text" id="input-custom-model" placeholder="例如 gemini-helium-medium">
+              <input type="text" id="input-custom-model" placeholder="例如 gemini-helium-low">
             </label>
           </div>
           <div class="model-hint-row">
@@ -199,7 +281,7 @@
           </div>
 
           <div class="field-row">
-            <label class="field">
+            <label class="field" id="field-idle-minutes">
               <span class="field-label">会话闲置满几分钟再整理</span>
               <input type="number" id="input-idle-minutes" min="0" max="1440" step="1" value="15">
             </label>
@@ -211,10 +293,11 @@
 
           <div class="field-row">
             <label class="field">
-              <span class="field-label">后台会话模式</span>
-              <select id="select-reuse">
-                <option value="false">每次新建独立整理对话（推荐，上下文更干净）</option>
-                <option value="true">复用同一个整理对话（--reuse-conversation）</option>
+              <span class="field-label">后台整理会话处理方式</span>
+              <select id="select-session-cleanup">
+                <option value="auto_archive">新建独立对话，整理完成后自动归档隐藏（推荐，列表最干净）</option>
+                <option value="keep_new">每次新建独立整理对话并保留在列表</option>
+                <option value="reuse">复用同一个整理对话（--reuse-conversation）</option>
               </select>
             </label>
             <label class="field">
@@ -223,11 +306,9 @@
             </label>
           </div>
 
-          <div class="actions">
-            <button type="button" id="btn-save-schedule" class="primary-btn">保存全部设置并生效</button>
-            <span id="schedule-msg" class="inline-msg"></span>
+          <div class="autosave-bar">
+            <span id="schedule-msg" class="inline-msg">所有修改会自动保存，后台约 10 秒内自动生效，无需手动点击保存。</span>
           </div>
-          <p class="footnote">保存后约 10 秒内后台调度器自动热重载新配置，上方状态条会自动刷新确认，无需重启 Antigravity。</p>
         </div>
       </section>
 

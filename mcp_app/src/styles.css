@@ -352,6 +352,81 @@ body {
   font-size: 12px;
 }
 
+/* 触发模式二选一卡片 */
+.mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+@media (max-width: 520px) {
+  .mode-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mode-card {
+  text-align: left;
+  background: var(--ma-subtle);
+  color: var(--ma-fg);
+  border: 1px solid var(--ma-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: inherit;
+}
+
+.mode-card:hover {
+  background: var(--ma-hover);
+}
+
+.mode-card.active {
+  background: color-mix(in srgb, var(--ma-primary) 12%, transparent);
+  border-color: var(--ma-primary);
+}
+
+.mode-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mode-card-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mode-card-desc {
+  font-size: 11px;
+  color: var(--ma-muted);
+  line-height: 1.45;
+}
+
+.mode-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--ma-primary);
+  border: 1px solid color-mix(in srgb, var(--ma-primary) 40%, transparent);
+  background: color-mix(in srgb, var(--ma-primary) 10%, transparent);
+  flex-shrink: 0;
+}
+
+.mode-tag.subtle {
+  color: var(--ma-muted);
+  border-color: var(--ma-border);
+  background: var(--ma-bg);
+}
+
+.switch-gap {
+  margin-top: 12px;
+}
+
 /* 运行频率分段按钮 */
 .cadence-bar {
   display: flex;
@@ -635,6 +710,17 @@ input[type="number"] {
   margin-top: 16px;
 }
 
+.autosave-bar {
+  margin-top: 14px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--ma-subtle);
+  border: 1px solid var(--ma-border);
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+}
+
 .primary-btn {
   background: var(--ma-primary);
   color: var(--ma-primary-fg);
@@ -836,6 +922,12 @@ input[type="number"] {
   color: var(--ma-success);
   border-color: color-mix(in srgb, var(--ma-success) 40%, transparent);
   background: color-mix(in srgb, var(--ma-success) 10%, transparent);
+}
+
+.badge.after-chat {
+  color: var(--ma-success);
+  border-color: color-mix(in srgb, var(--ma-success) 45%, transparent);
+  background: color-mix(in srgb, var(--ma-success) 12%, transparent);
 }
 
 .batch-meta {

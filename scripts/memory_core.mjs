@@ -357,6 +357,13 @@ export function scanEligiblePendingSessions(memoryRoot, options = {}) {
   const idleMinutes = options.idleMinutes === undefined ? 15 : Number(options.idleMinutes);
   const force = Boolean(options.force);
   const excludeConvId = String(options.excludeConversationId || "").trim();
+  const onlyIdsRaw = Array.isArray(options.onlyConversationIds)
+    ? options.onlyConversationIds
+    : options.onlyConversationIds instanceof Set
+      ? Array.from(options.onlyConversationIds)
+      : [];
+  const onlyIdSet = new Set(onlyIdsRaw.map((id) => String(id || "").trim()).filter(Boolean));
+  const hasTargetedIds = onlyIdSet.size > 0;
 
   const state = loadMemoryState(memoryRoot);
   const processedMap = state.processed || {};
@@ -385,13 +392,17 @@ export function scanEligiblePendingSessions(memoryRoot, options = {}) {
     if (!convId || !transcriptPath) {
       continue;
     }
+    if (hasTargetedIds && !onlyIdSet.has(convId)) {
+      continue;
+    }
     if (excludeConvId && convId === excludeConvId) {
       continue;
     }
     if (hasIgnoredPathSegment(transcriptPath)) {
       continue;
     }
-    if (!force && nowSec - updatedAt < idleSeconds) {
+    // 指定精准会话 ID 时由上层守护进程负责防抖判定，不再套用定时模式的闲置分钟门槛
+    if (!force && !hasTargetedIds && nowSec - updatedAt < idleSeconds) {
       continue;
     }
 

@@ -14,12 +14,21 @@ export const PLUGIN_NAME = "memory-anchor";
 // 合并进插件内部后的 sidecar ID（不再占用全局 Automations 独立列表）
 export const CONSOLIDATOR_SIDECAR_ID = `${PLUGIN_NAME}/consolidator`;
 export const LEGACY_STANDALONE_SIDECAR_ID = "memory-anchor-consolidator";
+export const DEFAULT_TRIGGER_MODE = "scheduled";
 export const DEFAULT_QUIET_HOURS = "21-8";
 export const DEFAULT_IDLE_MINUTES = 15;
 export const DEFAULT_MAX_SESSIONS = 10;
 
+// “每次对话后自动整理”模式的默认参数（均支持用户在界面或 CLI 中自由调整）
+export const DEFAULT_AFTER_CHAT_MODEL = "flash_lite";
+export const DEFAULT_DEBOUNCE_SECONDS = 120;
+export const DEFAULT_TRIGGER_ON_SWITCH = true;
+export const DEFAULT_AUTO_ARCHIVE = true;
+export const DEFAULT_RESPECT_QUIET_HOURS = false;
+
 // 允许的模型预设档位（空字符串表示遵循 Antigravity 默认 flash 档）
 const PRESET_MODELS = new Set(["", "default", "flash_lite", "flash", "pro"]);
+const TRIGGER_MODES = new Set(["scheduled", "after_chat"]);
 
 /**
  * 检测本机 IANA 时区，无法识别时回退为 UTC。
@@ -245,9 +254,22 @@ export function normalizeModelOption(rawModel) {
 }
 
 /**
- * 校验整理策略参数（闲置分钟数、单批会话上限、是否复用对话）。
+ * 校验触发模式（scheduled: 按时间表定期批量整理；after_chat: 每次对话后由常驻守护自动整理）。
  */
-export function normalizeStrategyOptions(rawOptions) {
+export function normalizeTriggerMode(rawMode) {
+  const value = String(rawMode || DEFAULT_TRIGGER_MODE).trim().toLowerCase();
+  if (!TRIGGER_MODES.has(value)) {
+    throw new Error(`不支持的触发模式: "${rawMode}"，仅支持 scheduled 或 after_chat`);
+  }
+  return value;
+}
+
+/**
+ * 校验整理策略参数（含定时模式与每次对话后模式的全部策略选项）。
+ */
+export function normalizeStrategyOptions(rawOptions = {}) {
+  const triggerMode = normalizeTriggerMode(rawOptions.triggerMode);
+
   const idleMinutes =
     rawOptions.idleMinutes === undefined || rawOptions.idleMinutes === ""
       ? DEFAULT_IDLE_MINUTES
@@ -264,9 +286,65 @@ export function normalizeStrategyOptions(rawOptions) {
     throw new Error("单次最多整理会话数必须是 1-50 之间的整数");
   }
 
+  const debounceSeconds =
+    rawOptions.debounceSeconds === undefined || rawOptions.debounceSeconds === ""
+      ? DEFAULT_DEBOUNCE_SECONDS
+      : Number(rawOptions.debounceSeconds);
+  if (!Number.isInteger(debounceSeconds) || debounceSeconds < 15 || debounceSeconds > 3600) {
+    throw new Error("对话停手等待时间必须是 15-3600 之间的整数（单位：秒）");
+  }
+
+  const triggerOnSwitch =
+    rawOptions.triggerOnSwitch === undefined
+      ? DEFAULT_TRIGGER_ON_SWITCH
+      : Boolean(rawOptions.triggerOnSwitch);
+
   const reuseConversation = Boolean(rawOptions.reuseConversation);
-  const model = normalizeModelOption(rawOptions.model);
-  return { idleMinutes, maxSessions, reuseConversation, model };
+  const autoArchive = reuseConversation
+    ? false
+    : rawOptions.autoArchive === undefined
+      ? DEFAULT_AUTO_ARCHIVE
+      : Boolean(rawOptions.autoArchive);
+
+  const respectQuietHours =
+    rawOptions.respectQuietHours === undefined
+      ? DEFAULT_RESPECT_QUIET_HOURS
+      : Boolean(rawOptions.respectQuietHours);
+
+  // 对话后模式下，若未显式指定模型则默认使用轻快档 flash_lite，用户仍可随时自由切换
+  const hasExplicitModel = rawOptions.model !== undefined && rawOptions.model !== null;
+  let model = normalizeModelOption(hasExplicitModel ? rawOptions.model : "");
+  if (triggerMode === "after_chat" && !hasExplicitModel) {
+    model = DEFAULT_AFTER_CHAT_MODEL;
+  }
+
+  return {
+    triggerMode,
+    idleMinutes,
+    maxSessions,
+    reuseConversation,
+    model,
+    debounceSeconds,
+    triggerOnSwitch,
+    autoArchive,
+    respectQuietHours,
+  };
+}
+
+/**
+ * 将停手等待秒数格式化为通俗中文，例如 30 -> "30 秒"、120 -> "2 分钟"。
+ */
+export function formatDebounceLabel(debounceSeconds) {
+  const sec = Number(debounceSeconds) || DEFAULT_DEBOUNCE_SECONDS;
+  if (sec < 60) {
+    return `${sec} 秒`;
+  }
+  if (sec % 60 === 0) {
+    return `${sec / 60} 分钟`;
+  }
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins} 分 ${rem} 秒`;
 }
 
 /**
@@ -447,6 +525,7 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
   const defaults = {
     exists: false,
     sidecarPath,
+    triggerMode: DEFAULT_TRIGGER_MODE,
     timeZone: fallbackTz,
     cronExpr: "0 8-20 * * *",
     fullSchedule: `CRON_TZ=${fallbackTz} 0 8-20 * * *`,
@@ -462,6 +541,10 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
     idleMinutes: DEFAULT_IDLE_MINUTES,
     maxSessions: DEFAULT_MAX_SESSIONS,
     reuseConversation: false,
+    debounceSeconds: DEFAULT_DEBOUNCE_SECONDS,
+    triggerOnSwitch: DEFAULT_TRIGGER_ON_SWITCH,
+    autoArchive: DEFAULT_AUTO_ARCHIVE,
+    respectQuietHours: DEFAULT_RESPECT_QUIET_HOURS,
   };
 
   if (!fs.existsSync(sidecarPath)) {
@@ -470,6 +553,124 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
 
   const raw = JSON.parse(fs.readFileSync(sidecarPath, "utf8"));
   const args = Array.isArray(raw.args) ? raw.args.map(String) : [];
+
+  // 读取辅助 UI 元数据（保留两套模式切换时的各自偏好，sidecar.json 始终为当前运行参数的权威来源）
+  let savedMeta = null;
+  const uiMetaPath = getScheduleUiMetaPath(memoryRoot);
+  if (fs.existsSync(uiMetaPath)) {
+    try {
+      const parsedMeta = JSON.parse(fs.readFileSync(uiMetaPath, "utf8"));
+      if (parsedMeta && typeof parsedMeta === "object") {
+        savedMeta = parsedMeta;
+      }
+    } catch {
+      savedMeta = null;
+    }
+  }
+
+  const isAfterChatDaemon =
+    String(raw.command || "").trim() === "node" &&
+    args.some((item) => item.includes("consolidation_daemon.mjs"));
+
+  if (isAfterChatDaemon) {
+    let timeZone = (savedMeta && savedMeta.timeZone) || fallbackTz;
+    let model = "";
+    let debounceSeconds = DEFAULT_DEBOUNCE_SECONDS;
+    let maxSessions = DEFAULT_MAX_SESSIONS;
+    let triggerOnSwitch = DEFAULT_TRIGGER_ON_SWITCH;
+    let autoArchive = false;
+    let respectQuietHours = false;
+    let quietStart = Number.isInteger(savedMeta && savedMeta.quietStart) ? savedMeta.quietStart : 21;
+    let quietEnd = Number.isInteger(savedMeta && savedMeta.quietEnd) ? savedMeta.quietEnd : 8;
+    const reuseConversation = args.includes("--reuse-conversation");
+
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === "--trigger-on-switch") {
+        triggerOnSwitch = true;
+      } else if (arg === "--no-trigger-on-switch") {
+        triggerOnSwitch = false;
+      } else if (arg === "--auto-archive") {
+        autoArchive = true;
+      } else if (arg === "--no-auto-archive") {
+        autoArchive = false;
+      } else if (arg.startsWith("--model=")) {
+        model = arg.slice("--model=".length).trim();
+      } else if (arg === "--model" && args[i + 1] !== undefined) {
+        model = args[i + 1].trim();
+        i += 1;
+      } else if (arg === "--debounce-seconds" && args[i + 1] !== undefined) {
+        const parsed = Number(args[i + 1]);
+        if (Number.isInteger(parsed)) {
+          debounceSeconds = parsed;
+        }
+        i += 1;
+      } else if (arg === "--max-sessions" && args[i + 1] !== undefined) {
+        const parsed = Number(args[i + 1]);
+        if (Number.isInteger(parsed)) {
+          maxSessions = parsed;
+        }
+        i += 1;
+      } else if (arg === "--tz" && args[i + 1] !== undefined) {
+        timeZone = args[i + 1].trim() || timeZone;
+        i += 1;
+      } else if (arg === "--quiet-hours" && args[i + 1] !== undefined) {
+        const qText = args[i + 1].trim();
+        i += 1;
+        if (qText && qText.toLowerCase() !== "off") {
+          try {
+            const qInfo = computeActiveHourList(qText);
+            respectQuietHours = qInfo.quietEnabled;
+            quietStart = qInfo.quietStart;
+            quietEnd = qInfo.quietEnd;
+          } catch {
+            // 忽略异常时段字符串
+          }
+        }
+      }
+    }
+
+    if (reuseConversation) {
+      autoArchive = false;
+    }
+
+    // 还原切回定时模式时使用的历史定时排期偏好
+    const savedCronExpr =
+      savedMeta && typeof savedMeta.cronExpr === "string" && savedMeta.cronExpr.trim()
+        ? savedMeta.cronExpr.trim()
+        : "0 8-20 * * *";
+    const savedFields = savedCronExpr.split(/\s+/);
+    const activeHours = savedFields.length === 5 ? expandCronHourField(savedFields[1]) : defaults.activeHours;
+
+    return {
+      exists: true,
+      sidecarPath,
+      triggerMode: "after_chat",
+      timeZone,
+      cronExpr: savedCronExpr,
+      fullSchedule: (savedMeta && savedMeta.fullSchedule) || `CRON_TZ=${timeZone} ${savedCronExpr}`,
+      cadence: (savedMeta && savedMeta.cadence) || "hourly",
+      mode: (savedMeta && savedMeta.cadence) === "custom" ? "custom" : "quiet",
+      quietEnabled:
+        savedMeta && typeof savedMeta.quietEnabled === "boolean" ? savedMeta.quietEnabled : true,
+      quietStart,
+      quietEnd,
+      dailyHour: Number.isInteger(savedMeta && savedMeta.dailyHour) ? savedMeta.dailyHour : 20,
+      dailyMinute: Number.isInteger(savedMeta && savedMeta.dailyMinute) ? savedMeta.dailyMinute : 0,
+      activeHours,
+      model,
+      idleMinutes: Number.isInteger(savedMeta && savedMeta.idleMinutes)
+        ? savedMeta.idleMinutes
+        : DEFAULT_IDLE_MINUTES,
+      maxSessions,
+      reuseConversation,
+      debounceSeconds,
+      triggerOnSwitch,
+      autoArchive,
+      respectQuietHours,
+    };
+  }
+
   const fullSchedule = args[0] ? args[0].trim() : "";
 
   let timeZone = fallbackTz;
@@ -535,32 +736,24 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
   let dailyMinute = 0;
 
   let matchedUiMeta = false;
-  const uiMetaPath = getScheduleUiMetaPath(memoryRoot);
-  if (fs.existsSync(uiMetaPath)) {
-    try {
-      const savedMeta = JSON.parse(fs.readFileSync(uiMetaPath, "utf8"));
-      if (savedMeta && savedMeta.fullSchedule === fullSchedule && savedMeta.cadence) {
-        cadence = savedMeta.cadence;
-        if (typeof savedMeta.quietEnabled === "boolean") {
-          quietEnabled = savedMeta.quietEnabled;
-        }
-        if (Number.isInteger(savedMeta.quietStart)) {
-          quietStart = savedMeta.quietStart;
-        }
-        if (Number.isInteger(savedMeta.quietEnd)) {
-          quietEnd = savedMeta.quietEnd;
-        }
-        if (Number.isInteger(savedMeta.dailyHour)) {
-          dailyHour = savedMeta.dailyHour;
-        }
-        if (Number.isInteger(savedMeta.dailyMinute)) {
-          dailyMinute = savedMeta.dailyMinute;
-        }
-        matchedUiMeta = true;
-      }
-    } catch {
-      // 忽略损坏的辅助提示文件，回退到直接解析 cron
+  if (savedMeta && savedMeta.fullSchedule === fullSchedule && savedMeta.cadence) {
+    cadence = savedMeta.cadence;
+    if (typeof savedMeta.quietEnabled === "boolean") {
+      quietEnabled = savedMeta.quietEnabled;
     }
+    if (Number.isInteger(savedMeta.quietStart)) {
+      quietStart = savedMeta.quietStart;
+    }
+    if (Number.isInteger(savedMeta.quietEnd)) {
+      quietEnd = savedMeta.quietEnd;
+    }
+    if (Number.isInteger(savedMeta.dailyHour)) {
+      dailyHour = savedMeta.dailyHour;
+    }
+    if (Number.isInteger(savedMeta.dailyMinute)) {
+      dailyMinute = savedMeta.dailyMinute;
+    }
+    matchedUiMeta = true;
   }
 
   if (!matchedUiMeta && fields.length === 5 && fields[2] === "*" && fields[3] === "*" && fields[4] === "*") {
@@ -600,6 +793,7 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
   return {
     exists: true,
     sidecarPath,
+    triggerMode: "scheduled",
     timeZone,
     cronExpr,
     fullSchedule,
@@ -615,13 +809,29 @@ export function parseCurrentSchedule(configDir, memoryRoot, installedPluginDir) 
     idleMinutes,
     maxSessions,
     reuseConversation,
+    debounceSeconds: Number.isInteger(savedMeta && savedMeta.debounceSeconds)
+      ? savedMeta.debounceSeconds
+      : DEFAULT_DEBOUNCE_SECONDS,
+    triggerOnSwitch:
+      savedMeta && typeof savedMeta.triggerOnSwitch === "boolean"
+        ? savedMeta.triggerOnSwitch
+        : DEFAULT_TRIGGER_ON_SWITCH,
+    autoArchive:
+      savedMeta && typeof savedMeta.autoArchive === "boolean"
+        ? savedMeta.autoArchive
+        : DEFAULT_AUTO_ARCHIVE,
+    respectQuietHours:
+      savedMeta && typeof savedMeta.respectQuietHours === "boolean"
+        ? savedMeta.respectQuietHours
+        : DEFAULT_RESPECT_QUIET_HOURS,
   };
 }
 
 /**
- * 将定时整理任务配置写入插件内置目录（plugins/memory-anchor/sidecars/consolidator/sidecar.json），
- * 若检测到旧版独立 Automations 目录则自动清理，避免重复任务且不再占用 Automations 列表。
- * 绝不触碰 config.json，严格遵守 Antigravity 权限模型。
+ * 将后台整理配置写入插件内置目录（plugins/memory-anchor/sidecars/consolidator/sidecar.json）：
+ * - scheduled 模式：使用 builtin: "schedule" 按 cron 定时触发 consolidation_gate.mjs；
+ * - after_chat 模式：使用 command: "node" 常驻运行 consolidation_daemon.mjs，监听对话结束并按防抖延迟自动调用轻快模型整理。
+ * 若检测到旧版独立 Automations 目录则自动清理；绝不触碰 config.json。
  */
 export function writeAutomationConfig(
   configDir,
@@ -635,6 +845,7 @@ export function writeAutomationConfig(
   const strategy = normalizeStrategyOptions(strategyRaw);
 
   const gateScript = path.join(installedPluginDir, "scripts", "consolidation_gate.mjs");
+  const daemonScript = path.join(installedPluginDir, "scripts", "consolidation_daemon.mjs");
   const helperScript = path.join(installedPluginDir, "scripts", "memory_helper.mjs");
   const skillFile = path.join(installedPluginDir, "skills", "memory-consolidation", "SKILL.md");
 
@@ -645,39 +856,102 @@ export function writeAutomationConfig(
       ? cronExpr
       : `CRON_TZ=${timeZone} ${cronExpr}`;
 
-  // 通过零消耗门卫脚本先本地检测是否有待整理会话：没有直接退出，有才调用 agentapi 启动整理
-  const args = [
-    scheduleString,
-    "node",
-    gateScript,
-    "--idle-minutes",
-    String(strategy.idleMinutes),
-    "--max-sessions",
-    String(strategy.maxSessions),
-  ];
-  if (strategy.model) {
-    args.push("--model", strategy.model);
-  }
-  if (strategy.reuseConversation) {
-    args.push("--reuse-conversation");
-  }
-
-  const modelDesc = strategy.model ? `模型 ${strategy.model}` : "默认模型（flash）";
-  const sidecarConfig = {
-    builtin: "schedule",
-    args,
-    restart_policy: "always",
-    display_name: "长期记忆自动整理（Memory Anchor）",
-    description: `仿 Codex 长期记忆整理：按 ${timeZone} 时区执行，${scheduleInfo.summaryLabel}，${modelDesc}；先本地零消耗检测待整理会话，仅在存在闲置满 ${strategy.idleMinutes} 分钟的新会话时才启动整理（单批上限 ${strategy.maxSessions} 场）。`,
-    agent_permissions: {
-      access_grants: [
-        `command(node ${helperArg})`,
-        `read_file(${memoryRoot})`,
-        `write_file(${memoryRoot})`,
-        `read_file(${skillFile})`,
-      ],
-    },
+  const sharedPermissions = {
+    access_grants: [
+      `command(node ${helperArg})`,
+      `read_file(${memoryRoot})`,
+      `write_file(${memoryRoot})`,
+      `read_file(${skillFile})`,
+    ],
   };
+
+  let sidecarConfig;
+  let summaryLabel = scheduleInfo.summaryLabel;
+
+  if (strategy.triggerMode === "after_chat") {
+    const args = [
+      daemonScript,
+      "--debounce-seconds",
+      String(strategy.debounceSeconds),
+      "--max-sessions",
+      String(strategy.maxSessions),
+      "--tz",
+      timeZone,
+    ];
+    if (strategy.model) {
+      args.push("--model", strategy.model);
+    }
+    args.push(strategy.triggerOnSwitch ? "--trigger-on-switch" : "--no-trigger-on-switch");
+    if (strategy.reuseConversation) {
+      args.push("--reuse-conversation");
+    } else if (strategy.autoArchive) {
+      args.push("--auto-archive");
+    } else {
+      args.push("--no-auto-archive");
+    }
+
+    let quietDesc = "";
+    if (strategy.respectQuietHours && scheduleInfo.uiMeta) {
+      const qStart = Number.isInteger(scheduleInfo.uiMeta.quietStart)
+        ? scheduleInfo.uiMeta.quietStart
+        : 21;
+      const qEnd = Number.isInteger(scheduleInfo.uiMeta.quietEnd)
+        ? scheduleInfo.uiMeta.quietEnd
+        : 8;
+      if (qStart !== qEnd) {
+        args.push("--quiet-hours", `${qStart}-${qEnd}`);
+        const sLabel = String(qStart).padStart(2, "0") + ":00";
+        const eLabel = String(qEnd).padStart(2, "0") + ":00";
+        quietDesc = `，${sLabel}-${eLabel} 夜间暂停`;
+      }
+    }
+
+    const debounceLabel = formatDebounceLabel(strategy.debounceSeconds);
+    const switchLabel = strategy.triggerOnSwitch ? "（或切换新对话时立即触发）" : "";
+    const cleanupLabel = strategy.reuseConversation
+      ? "复用同一整理会话"
+      : strategy.autoArchive
+        ? "整理完成后自动归档后台会话"
+        : "每次新建独立整理会话";
+    const modelDesc = strategy.model ? `模型 ${strategy.model}` : "默认模型（flash）";
+    summaryLabel = `每次对话后自动整理：停手 ${debounceLabel}${switchLabel}，${modelDesc}，${cleanupLabel}${quietDesc}`;
+
+    sidecarConfig = {
+      command: "node",
+      args,
+      restart_policy: "always",
+      display_name: "长期记忆自动整理（Memory Anchor）",
+      description: `仿 Codex 长期记忆实时整理：${summaryLabel}；平时本地零模型消耗待命，仅在对话结束后自动唤醒整理。`,
+      agent_permissions: sharedPermissions,
+    };
+  } else {
+    // 定时模式：通过零消耗门卫脚本先本地检测是否有待整理会话，没有直接退出，有才调用 agentapi 启动整理
+    const args = [
+      scheduleString,
+      "node",
+      gateScript,
+      "--idle-minutes",
+      String(strategy.idleMinutes),
+      "--max-sessions",
+      String(strategy.maxSessions),
+    ];
+    if (strategy.model) {
+      args.push("--model", strategy.model);
+    }
+    if (strategy.reuseConversation) {
+      args.push("--reuse-conversation");
+    }
+
+    const modelDesc = strategy.model ? `模型 ${strategy.model}` : "默认模型（flash）";
+    sidecarConfig = {
+      builtin: "schedule",
+      args,
+      restart_policy: "always",
+      display_name: "长期记忆自动整理（Memory Anchor）",
+      description: `仿 Codex 长期记忆整理：按 ${timeZone} 时区执行，${scheduleInfo.summaryLabel}，${modelDesc}；先本地零消耗检测待整理会话，仅在存在闲置满 ${strategy.idleMinutes} 分钟的新会话时才启动整理（单批上限 ${strategy.maxSessions} 场）。`,
+      agent_permissions: sharedPermissions,
+    };
+  }
 
   writeJsonAtomic(sidecarPath, sidecarConfig);
 
@@ -693,18 +967,25 @@ export function writeAutomationConfig(
     }
   }
 
-  // 同步记录 UI 还原提示，确保界面再次打开时准确回显频率和免打扰起止点
-  if (scheduleInfo.uiMeta) {
-    writeJsonAtomic(getScheduleUiMetaPath(memoryRoot), {
-      fullSchedule: scheduleString,
-      ...scheduleInfo.uiMeta,
-    });
-  }
+  // 同步记录两套模式的 UI 还原提示，切换模式时互不丢失各自的历史参数
+  writeJsonAtomic(getScheduleUiMetaPath(memoryRoot), {
+    triggerMode: strategy.triggerMode,
+    timeZone,
+    cronExpr: cronExpr.replace(/^(?:CRON_TZ|TZ)=\S+\s+/, ""),
+    fullSchedule: scheduleString,
+    idleMinutes: strategy.idleMinutes,
+    debounceSeconds: strategy.debounceSeconds,
+    triggerOnSwitch: strategy.triggerOnSwitch,
+    autoArchive: strategy.autoArchive,
+    respectQuietHours: strategy.respectQuietHours,
+    ...(scheduleInfo.uiMeta || {}),
+  });
 
   return {
     sidecarPath,
+    triggerMode: strategy.triggerMode,
     scheduleString,
-    summaryLabel: scheduleInfo.summaryLabel,
+    summaryLabel,
     strategy,
     removedLegacyStandalone,
   };

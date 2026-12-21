@@ -1,5 +1,5 @@
 /**
- * Memory Anchor 零消耗待整理会话门卫脚本（Windows / macOS / Linux 通用）。
+ * Memory Anchor 零消耗待整理会话门卫脚本（定时批量模式，Windows / macOS / Linux 通用）。
  *
  * 由 Antigravity 定时调度器（"builtin": "schedule"）直接触发：
  * 1. 先纯本地检查是否存在尚未过期的整理锁，以及是否有真正达到闲置条件的待整理会话。
@@ -15,17 +15,21 @@
  *   --dry-run                只检查并打印将要执行的 agentapi 参数，不真正启动会话
  */
 
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  SCHEDULED_JOB_TITLE,
+  buildAgentApiLaunchPlan,
+  buildConsolidationPrompt,
+  launchConsolidationConversation,
+} from "./consolidation_runner.mjs";
 import {
   ensureMemoryVaultInitialized,
   getMemoryRoot,
   inspectTranscriptHasWork,
   isConsolidationLocked,
   scanEligiblePendingSessions,
-  writeJsonAtomic,
 } from "./memory_core.mjs";
 import {
   DEFAULT_IDLE_MINUTES,
@@ -38,6 +42,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, "..");
 
 function parseGateArgs(argv) {
   const options = {
+    triggerMode: "scheduled",
     idleMinutes: DEFAULT_IDLE_MINUTES,
     maxSessions: DEFAULT_MAX_SESSIONS,
     model: "",
@@ -69,104 +74,6 @@ function parseGateArgs(argv) {
   }
 
   return options;
-}
-
-/**
- * 拼装整理任务提示词（引用当前机器上真实的绝对路径）。
- */
-function buildConsolidationPrompt(memoryRoot, strategy) {
-  const helperScript = path.join(PLUGIN_ROOT, "scripts", "memory_helper.mjs");
-  const skillFile = path.join(PLUGIN_ROOT, "skills", "memory-consolidation", "SKILL.md");
-  const globalMemoryFile = path.join(memoryRoot, "MEMORY.md");
-  const summaryFile = path.join(memoryRoot, "memory_summary.md");
-  const helperArg = helperScript.includes(" ") ? `"${helperScript}"` : helperScript;
-
-  return (
-    `[MEMORY_CONSOLIDATION_JOB] 请阅读技能文件 ${skillFile}，` +
-    `严格按照其中的两步整理流程（Phase 1 单会话脱敏提取 + Phase 2 跨会话合并去重并刷新摘要）整理待处理会话。` +
-    `步骤：1）先执行命令 node ${helperArg} prepare --idle-minutes ${strategy.idleMinutes} --max-sessions ${strategy.maxSessions}；` +
-    `2）如果输出 status 为 noop 或 locked，直接汇报状态并结束；` +
-    `3）如果 status 为 ready，按手册逐个完成脱敏提取、更新 ${globalMemoryFile}、相关项目记忆文件及 ${summaryFile}；` +
-    `4）最后务必执行 node ${helperArg} complete --all-staged 标记完成并释放锁（若中途失败无法继续则执行 release-lock）。`
-  );
-}
-
-/**
- * 直接调用 agentapi（不经过 shell，避免参数转义与 Windows .bat 找不到可执行文件问题）。
- * 优先使用调度器注入的 ANTIGRAVITY_AGENTAPI_EXE，其次回退到本机可执行文件。
- */
-function invokeAgentApi(agentApiArgs) {
-  const exe = (process.env.ANTIGRAVITY_AGENTAPI_EXE || "").trim();
-  if (exe) {
-    return spawnSync(exe, ["agentapi", ...agentApiArgs], {
-      env: process.env,
-      encoding: "utf8",
-    });
-  }
-
-  // Windows 下若环境变量未注入 ANTIGRAVITY_AGENTAPI_EXE，从 agentapi.bat 解析真实 exe 路径
-  if (process.platform === "win32") {
-    const whereRes = spawnSync("where.exe", ["agentapi.bat"], { encoding: "utf8" });
-    const batPath = String(whereRes.stdout || "")
-      .split(/\r?\n/)[0]
-      .trim();
-    if (batPath && fs.existsSync(batPath)) {
-      const batText = fs.readFileSync(batPath, "utf8");
-      const exeMatch = batText.match(/"([^"]+language_server[^"]*\.exe)"/i);
-      if (exeMatch && fs.existsSync(exeMatch[1])) {
-        return spawnSync(exeMatch[1], ["agentapi", ...agentApiArgs], {
-          env: process.env,
-          encoding: "utf8",
-        });
-      }
-    }
-  }
-
-  return spawnSync("agentapi", agentApiArgs, {
-    env: process.env,
-    encoding: "utf8",
-  });
-}
-
-/**
- * 尝试从 agentapi new-conversation 的标准输出中提取新建会话的 ID（用于复用模式）。
- */
-function extractConversationIdFromOutput(stdoutText) {
-  const text = String(stdoutText || "").trim();
-  if (!text) {
-    return "";
-  }
-  try {
-    const parsed = JSON.parse(text);
-    const id =
-      parsed.conversationId ||
-      parsed.conversation_id ||
-      (parsed.conversation && (parsed.conversation.id || parsed.conversation.conversationId));
-    if (typeof id === "string" && id.trim()) {
-      return id.trim();
-    }
-  } catch {
-    // 非 JSON 输出时回退到 UUID 匹配
-  }
-  const uuidMatch = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-  return uuidMatch ? uuidMatch[0] : "";
-}
-
-function getReuseStatePath(memoryRoot) {
-  return path.join(memoryRoot, ".reuse_conversation.json");
-}
-
-function loadSavedReuseConversationId(memoryRoot) {
-  const filePath = getReuseStatePath(memoryRoot);
-  if (!fs.existsSync(filePath)) {
-    return "";
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    return typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "";
-  } catch {
-    return "";
-  }
 }
 
 function main() {
@@ -218,33 +125,26 @@ function main() {
     return;
   }
 
-  const promptText = buildConsolidationPrompt(memoryRoot, strategy);
-
-  // 3. 构造 agentapi 参数（支持新建对话与复用上次整理对话）
-  const newConvArgs = ["new-conversation"];
-  if (strategy.model) {
-    newConvArgs.push(`--model=${strategy.model}`);
-  }
-  newConvArgs.push("--title=Memory Anchor 自动整理", "--", promptText);
-
-  const savedReuseId = strategy.reuseConversation ? loadSavedReuseConversationId(memoryRoot) : "";
+  const promptText = buildConsolidationPrompt(PLUGIN_ROOT, memoryRoot, {
+    idleMinutes: strategy.idleMinutes,
+    maxSessions: strategy.maxSessions,
+    trigger: "scheduled",
+  });
 
   if (rawOptions.dryRun) {
-    const plannedArgs = savedReuseId
-      ? [
-          "send-message",
-          "--as-user",
-          ...(strategy.model ? [`--model=${strategy.model}`] : []),
-          savedReuseId,
-          promptText,
-        ]
-      : newConvArgs;
+    const plan = buildAgentApiLaunchPlan({
+      memoryRoot,
+      promptText,
+      model: strategy.model,
+      reuseConversation: strategy.reuseConversation,
+      title: SCHEDULED_JOB_TITLE,
+    });
     process.stdout.write(
       `${JSON.stringify({
         action: "launch",
         eligibleCount: actionable.length,
-        reuseConversation: Boolean(savedReuseId),
-        agentApiArgs: plannedArgs,
+        reuseConversation: Boolean(plan.savedReuseId),
+        agentApiArgs: plan.savedReuseId ? plan.sendArgs : plan.newConvArgs,
       })}\n`
     );
     return;
@@ -254,31 +154,19 @@ function main() {
     `[memory-anchor gate] 检测到 ${actionable.length} 场待整理会话，正在启动后台整理。\n`
   );
 
-  // 若开启复用且已有历史整理会话 ID，先尝试向旧会话续发；失败时自动回退为新建会话
-  if (savedReuseId) {
-    const sendArgs = ["send-message", "--as-user"];
-    if (strategy.model) {
-      sendArgs.push(`--model=${strategy.model}`);
-    }
-    sendArgs.push(savedReuseId, promptText);
+  const launchRes = launchConsolidationConversation({
+    memoryRoot,
+    promptText,
+    model: strategy.model,
+    reuseConversation: strategy.reuseConversation,
+    title: SCHEDULED_JOB_TITLE,
+    logPrefix: "[memory-anchor gate]",
+  });
 
-    const sendRes = invokeAgentApi(sendArgs);
-    if (sendRes.status === 0) {
-      if (sendRes.stdout) {
-        process.stdout.write(sendRes.stdout);
-      }
-      return;
-    }
-    process.stderr.write(
-      `[memory-anchor gate] 复用旧整理会话失败，自动回退为新建会话: ${sendRes.stderr || sendRes.error?.message || ""}\n`
-    );
-  }
-
-  const launchRes = invokeAgentApi(newConvArgs);
   if (launchRes.stdout) {
     process.stdout.write(launchRes.stdout);
   }
-  if (launchRes.status !== 0) {
+  if (!launchRes.ok) {
     if (launchRes.stderr) {
       process.stderr.write(launchRes.stderr);
     }
@@ -286,16 +174,6 @@ function main() {
       process.stderr.write(`[memory-anchor gate] 启动 agentapi 失败: ${launchRes.error.message}\n`);
     }
     process.exit(launchRes.status || 1);
-  }
-
-  if (strategy.reuseConversation) {
-    const newId = extractConversationIdFromOutput(launchRes.stdout);
-    if (newId) {
-      writeJsonAtomic(getReuseStatePath(memoryRoot), {
-        conversationId: newId,
-        updatedAtIso: new Date().toISOString(),
-      });
-    }
   }
 }
 

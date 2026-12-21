@@ -13,14 +13,20 @@ import {
 
 const $ = (id) => document.getElementById(id);
 const DEFAULT_TIER_VALUES = new Set(["", "flash_lite", "flash", "pro"]);
+const PRESET_DEBOUNCE_VALUES = new Set(["30", "60", "120", "300", "600"]);
+const DEFAULT_AFTER_CHAT_MODEL = "flash_lite";
 
-const mcpApp = new App({ name: "Memory Anchor", version: "2.0.0" }, {});
+const mcpApp = new App({ name: "Memory Anchor", version: "2.1.0" }, {});
 
 const state = {
+  triggerMode: "scheduled",
   cadence: "hourly",
   currentFileKey: "memory_summary.md",
   dirty: false,
   reloadTimer: null,
+  autoSaveTimer: null,
+  autoSaveInFlight: false,
+  autoSaveQueued: false,
   rawCache: new Map(),
   knownModelValues: new Set(DEFAULT_TIER_VALUES),
   modelsLoaded: false,
@@ -28,6 +34,10 @@ const state = {
   modelTouched: false,
   initialOverviewApplied: false,
 };
+
+const AUTO_SAVE_CLICK_DELAY_MS = 280;
+const AUTO_SAVE_TYPING_DELAY_MS = 650;
+const AUTO_SAVE_IDLE_HINT = "所有修改会自动保存，后台约 10 秒内自动生效，无需手动点击保存。";
 
 function applyHostContext(ctx) {
   if (!ctx || typeof ctx !== "object") {
@@ -108,7 +118,7 @@ function showMsg(el, text, level) {
 function initTimeSelects() {
   for (let h = 0; h < 24; h += 1) {
     const label = padHour(h);
-    for (const id of ["quiet-start", "quiet-end", "daily-hour"]) {
+    for (const id of ["quiet-start", "quiet-end", "daily-hour", "after-quiet-start", "after-quiet-end"]) {
       const opt = document.createElement("option");
       opt.value = String(h);
       opt.textContent = label;
@@ -122,6 +132,119 @@ function initTimeSelects() {
     opt.value = String(m);
     opt.textContent = `${pad2(m)} 分`;
     minSel.appendChild(opt);
+  }
+}
+
+function formatDebounceText(seconds) {
+  const sec = Number(seconds) || 120;
+  if (sec < 60) {
+    return `${sec} 秒`;
+  }
+  if (sec % 60 === 0) {
+    return `${sec / 60} 分钟`;
+  }
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins} 分 ${rem} 秒`;
+}
+
+function getSelectedDebounceSeconds() {
+  const sel = $("select-debounce").value;
+  if (sel === "__custom__") {
+    return Number($("input-custom-debounce").value);
+  }
+  return Number(sel);
+}
+
+function applyDebounceToUi(seconds) {
+  const sec = Number.isInteger(Number(seconds)) ? Number(seconds) : 120;
+  const valStr = String(sec);
+  if (PRESET_DEBOUNCE_VALUES.has(valStr)) {
+    $("select-debounce").value = valStr;
+    $("custom-debounce-field").classList.add("hidden");
+  } else {
+    $("select-debounce").value = "__custom__";
+    $("custom-debounce-field").classList.remove("hidden");
+  }
+  $("input-custom-debounce").value = valStr;
+}
+
+function updateSessionCleanupOptions(triggerMode) {
+  const select = $("select-session-cleanup");
+  const prev = select.value;
+  const autoOpt = select.querySelector('option[value="auto_archive"]');
+  if (autoOpt) {
+    autoOpt.disabled = triggerMode !== "after_chat";
+    autoOpt.hidden = triggerMode !== "after_chat";
+  }
+  if (triggerMode !== "after_chat" && prev === "auto_archive") {
+    select.value = "keep_new";
+  }
+}
+
+function renderAfterChatPreview() {
+  const debounceSec = getSelectedDebounceSeconds();
+  const debounceText =
+    Number.isInteger(debounceSec) && debounceSec >= 15 && debounceSec <= 3600
+      ? formatDebounceText(debounceSec)
+      : "请填写 15-3600 秒";
+  const triggerOnSwitch = $("switch-trigger-on-switch").checked;
+  const respectQuiet = $("switch-respect-quiet").checked;
+  $("after-chat-quiet-controls").classList.toggle("hidden", !respectQuiet);
+
+  const model = getSelectedModel() || DEFAULT_AFTER_CHAT_MODEL;
+  const cleanup = $("select-session-cleanup").value;
+  const cleanupText =
+    cleanup === "reuse"
+      ? "复用同一个整理对话"
+      : cleanup === "auto_archive"
+        ? "整理完后自动归档隐藏后台会话"
+        : "新建独立整理对话并保留";
+  const switchText = triggerOnSwitch ? "（或新开/切换到其他对话时立即）" : "";
+  const quietText = respectQuiet
+    ? `；${padHour(Number($("after-quiet-start").value))} - ${padHour(
+        Number($("after-quiet-end").value)
+      )} 夜间暂缓触发`
+    : "";
+
+  $("after-chat-preview").textContent =
+    `对话停手满 ${debounceText}${switchText}，自动使用 ${model} 整理本次对话，${cleanupText}${quietText}。`;
+}
+
+function setTriggerModeUi(nextMode, options = {}) {
+  const normalized = nextMode === "after_chat" ? "after_chat" : "scheduled";
+  const changed = state.triggerMode !== normalized;
+  state.triggerMode = normalized;
+
+  for (const card of document.querySelectorAll(".mode-card")) {
+    card.classList.toggle("active", card.dataset.triggerMode === normalized);
+  }
+
+  const isAfterChat = normalized === "after_chat";
+  $("mode-panel-after-chat").classList.toggle("hidden", !isAfterChat);
+  $("mode-panel-scheduled").classList.toggle("hidden", isAfterChat);
+  $("field-idle-minutes").classList.toggle("hidden", isAfterChat);
+  updateSessionCleanupOptions(normalized);
+
+  // 从界面手动切到“每次对话后自动整理”且模型还是空默认时，自动给出推荐的轻快默认档 flash_lite，用户可随时再切换
+  if (isAfterChat && options.fromUserClick) {
+    const currentModel = getSelectedModel();
+    if (!currentModel && !state.modelTouched) {
+      applyModelToUi(DEFAULT_AFTER_CHAT_MODEL);
+    }
+    if (changed && $("select-session-cleanup").value === "keep_new") {
+      $("select-session-cleanup").value = "auto_archive";
+    }
+  }
+
+  if (isAfterChat) {
+    renderAfterChatPreview();
+  } else {
+    renderSchedulePreview();
+  }
+
+  if (options.fromUserClick) {
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
   }
 }
 
@@ -244,7 +367,7 @@ function computePreview() {
   };
 }
 
-function setCadenceUi(nextCadence) {
+function setCadenceUi(nextCadence, options = {}) {
   state.cadence = nextCadence;
   for (const btn of document.querySelectorAll(".seg-btn")) {
     btn.classList.toggle("active", btn.dataset.cadence === nextCadence);
@@ -256,6 +379,10 @@ function setCadenceUi(nextCadence) {
   $("section-daily").classList.toggle("hidden", nextCadence !== "daily");
   $("section-custom").classList.toggle("hidden", nextCadence !== "custom");
   renderSchedulePreview();
+
+  if (options.fromUserClick) {
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  }
 }
 
 function renderSchedulePreview() {
@@ -290,23 +417,26 @@ function renderLiveStatus(live) {
     logsBox.classList.add("hidden");
   }
 
+  const isAfterChatLive = Boolean(live && live.triggerMode === "after_chat");
+  const modeTitlePrefix = isAfterChatLive ? "对话后自动整理" : "内置定时整理";
+
   if (!live || !live.available) {
     dot.className = "status-dot";
-    title.textContent = "内置定时整理状态：暂无法读取调度日志";
+    title.textContent = `${modeTitlePrefix}状态：暂无法读取运行日志`;
     sub.textContent = "仍可正常修改并保存设置，保存后在 Antigravity 桌面端会自动生效。";
     return;
   }
 
   if (!live.discovered) {
     dot.className = "status-dot disabled";
-    title.textContent = "内置定时整理：尚未初始化";
-    sub.textContent = "点下方“保存全部设置并生效”即可在插件内部生成定时整理配置。";
+    title.textContent = `${modeTitlePrefix}：尚未初始化`;
+    sub.textContent = "在下方调整任意一项设置后，会自动在插件内部生成配置并启动。";
     return;
   }
 
   if (!live.enabled) {
     dot.className = "status-dot disabled";
-    title.textContent = "内置定时整理：未运行或待启用";
+    title.textContent = `${modeTitlePrefix}：未运行或待启用`;
     sub.textContent =
       "请在 Plugins > Installed > memory-anchor 页面确认开启插件并批准权限即可启动。";
     return;
@@ -314,32 +444,56 @@ function renderLiveStatus(live) {
 
   if (live.status === "SIDECAR_STATUS_ERRORED") {
     dot.className = "status-dot error";
-    title.textContent = "内置定时整理：已启用但运行异常";
-    sub.textContent = live.lastError || "请展开下方日志或检查 Cron 表达式。";
+    title.textContent = `${modeTitlePrefix}：已启用但运行异常`;
+    sub.textContent = live.lastError || "请展开下方日志或检查参数配置。";
     return;
   }
 
   if (live.status === "SIDECAR_STATUS_RUNNING") {
     dot.className = "status-dot running";
-    title.textContent = "内置定时整理：运行中";
+    title.textContent = `${modeTitlePrefix}：运行中`;
     const parts = [];
-    if (live.nextRunUtc) {
-      const localNext = formatLocalTime(live.nextRunUtc);
-      const localBy = live.willRunByUtc ? formatLocalTime(live.willRunByUtc) : "";
-      parts.push(
-        localBy ? `下次巡检：${localNext}（约 ${localBy} 前触发）` : `下次巡检：${localNext}`
-      );
+    if (isAfterChatLive) {
+      const ds = live.daemonStatus || null;
+      if (ds) {
+        parts.push(`模型：${ds.model || DEFAULT_AFTER_CHAT_MODEL}`);
+        parts.push(`停手等待：${formatDebounceText(ds.debounceSeconds)}`);
+        if (ds.activeJobId) {
+          parts.push(`正在后台整理（${String(ds.activeJobId).slice(0, 8)}）`);
+        } else if (ds.pausedByQuietHours) {
+          parts.push("当前处于夜间暂停时段");
+        } else if (Array.isArray(ds.waitingSessions) && ds.waitingSessions.length > 0) {
+          const first = ds.waitingSessions[0];
+          parts.push(
+            first.running
+              ? `有 ${ds.waitingSessions.length} 场对话正在进行中`
+              : `待整理倒计时 ${ds.waitingSessions.length} 场（约 ${first.remainingSeconds} 秒后触发）`
+          );
+        } else {
+          parts.push("本地零消耗待命中");
+        }
+      } else {
+        parts.push("常驻守护待命中（对话结束后自动使用轻快模型整理）");
+      }
+    } else {
+      if (live.nextRunUtc) {
+        const localNext = formatLocalTime(live.nextRunUtc);
+        const localBy = live.willRunByUtc ? formatLocalTime(live.willRunByUtc) : "";
+        parts.push(
+          localBy ? `下次巡检：${localNext}（约 ${localBy} 前触发）` : `下次巡检：${localNext}`
+        );
+      }
+      if (live.activeSchedule) {
+        parts.push(`当前生效：${live.activeSchedule}`);
+      }
     }
-    if (live.activeSchedule) {
-      parts.push(`当前生效：${live.activeSchedule}`);
-    }
-    sub.textContent = parts.join(" · ") || "调度器运行正常。";
+    sub.textContent = parts.join(" · ") || "后台服务运行正常。";
     return;
   }
 
   dot.className = "status-dot running";
-  title.textContent = `内置定时整理：已启用（${live.status || "启动中"}）`;
-  sub.textContent = live.lastError || "正在初始化调度器...";
+  title.textContent = `${modeTitlePrefix}：已启用（${live.status || "启动中"}）`;
+  sub.textContent = live.lastError || "正在初始化后台服务...";
 }
 
 function removeTempModelOptions() {
@@ -358,6 +512,9 @@ function applyModelToUi(modelValue) {
     select.value = val;
     $("custom-model-field").classList.add("hidden");
     $("input-custom-model").value = "";
+    if (state.triggerMode === "after_chat") {
+      renderAfterChatPreview();
+    }
     return;
   }
 
@@ -370,12 +527,18 @@ function applyModelToUi(modelValue) {
     select.value = val;
     $("custom-model-field").classList.add("hidden");
     $("input-custom-model").value = "";
+    if (state.triggerMode === "after_chat") {
+      renderAfterChatPreview();
+    }
     return;
   }
 
   select.value = "__custom__";
   $("custom-model-field").classList.remove("hidden");
   $("input-custom-model").value = val;
+  if (state.triggerMode === "after_chat") {
+    renderAfterChatPreview();
+  }
 }
 
 function getSelectedModel() {
@@ -497,11 +660,15 @@ function applyOverviewToUi(overview) {
   $("stat-last").textContent = formatLocalTime(st.lastConsolidatedAt) || "尚未整理";
 
   const sc = overview.schedule || {};
+  const triggerMode = sc.triggerMode === "after_chat" ? "after_chat" : "scheduled";
+
   $("input-tz").value = sc.timeZone || "Asia/Shanghai";
   $("input-cron").value = sc.cronExpr || "0 8-20 * * *";
   $("quiet-enabled").checked = Boolean(sc.quietEnabled);
   $("quiet-start").value = String(sc.quietStart ?? 21);
   $("quiet-end").value = String(sc.quietEnd ?? 8);
+  $("after-quiet-start").value = String(sc.quietStart ?? 21);
+  $("after-quiet-end").value = String(sc.quietEnd ?? 8);
   $("daily-hour").value = String(sc.dailyHour ?? 20);
 
   const minVal = String(sc.dailyMinute ?? 0);
@@ -514,15 +681,27 @@ function applyOverviewToUi(overview) {
   }
   minSel.value = minVal;
 
+  applyDebounceToUi(sc.debounceSeconds ?? 120);
+  $("switch-trigger-on-switch").checked = sc.triggerOnSwitch !== false;
+  $("switch-respect-quiet").checked = Boolean(sc.respectQuietHours);
+
   state.savedModel = String(sc.model || "").trim();
   state.modelTouched = false;
   applyModelToUi(state.savedModel);
 
   $("input-idle-minutes").value = String(sc.idleMinutes ?? 15);
   $("input-max-sessions").value = String(sc.maxSessions ?? 10);
-  $("select-reuse").value = sc.reuseConversation ? "true" : "false";
+
+  const cleanupMode = sc.reuseConversation
+    ? "reuse"
+    : triggerMode === "after_chat" && sc.autoArchive !== false
+      ? "auto_archive"
+      : "keep_new";
+  updateSessionCleanupOptions(triggerMode);
+  $("select-session-cleanup").value = cleanupMode;
 
   setCadenceUi(sc.cadence || "hourly");
+  setTriggerModeUi(triggerMode, { fromUserClick: false });
 
   const select = $("memory-select");
   const prevKey = select.value || state.currentFileKey;
@@ -560,57 +739,147 @@ async function loadOverview(alsoLoadFile = false) {
   }
 }
 
+/**
+ * 预约一次防抖自动保存：合并短时间内的连续操作，避免后台服务反复热重载。
+ */
+function scheduleAutoSave(delayMs = AUTO_SAVE_CLICK_DELAY_MS) {
+  if (!state.initialOverviewApplied) {
+    return;
+  }
+  if (state.autoSaveTimer) {
+    clearTimeout(state.autoSaveTimer);
+  }
+  showMsg($("schedule-msg"), "正在自动保存...", "");
+  state.autoSaveTimer = setTimeout(() => {
+    state.autoSaveTimer = null;
+    saveSchedule();
+  }, Math.max(0, delayMs));
+}
+
+function flushPendingAutoSave() {
+  if (!state.autoSaveTimer) {
+    return;
+  }
+  clearTimeout(state.autoSaveTimer);
+  state.autoSaveTimer = null;
+  saveSchedule();
+}
+
 async function saveSchedule() {
-  const btn = $("btn-save-schedule");
   const msg = $("schedule-msg");
 
+  // 若上一笔自动保存还在途中，排队等它结束后再按最新表单值保存一次，杜绝并发乱序覆盖
+  if (state.autoSaveInFlight) {
+    state.autoSaveQueued = true;
+    return;
+  }
+
+  const isAfterChat = state.triggerMode === "after_chat";
   const isInterval =
     state.cadence === "hourly" || state.cadence === "every_2h" || state.cadence === "every_4h";
   const quietEnabled = $("quiet-enabled").checked;
-  const quietStart = Number($("quiet-start").value);
-  const quietEnd = Number($("quiet-end").value);
+  const respectQuietHours = $("switch-respect-quiet").checked;
+  const quietStart = Number(isAfterChat ? $("after-quiet-start").value : $("quiet-start").value);
+  const quietEnd = Number(isAfterChat ? $("after-quiet-end").value : $("quiet-end").value);
+  const debounceSeconds = getSelectedDebounceSeconds();
+  const idleMinutes = Number($("input-idle-minutes").value);
+  const maxSessions = Number($("input-max-sessions").value);
+  const timeZone = $("input-tz").value.trim();
+  const cronExpr = $("input-cron").value.trim();
   const model = getSelectedModel();
 
-  if (isInterval && quietEnabled && quietStart === quietEnd) {
-    showMsg(msg, "开始休息和恢复运行不能选同一个整点（如需全天运行请关闭开关）", "err");
-    return;
+  if (isAfterChat) {
+    if (!Number.isInteger(debounceSeconds) || debounceSeconds < 15 || debounceSeconds > 3600) {
+      showMsg(msg, "暂未保存：对话停手等待时间需为 15-3600 之间的整数（秒）", "warn");
+      return;
+    }
+    if (respectQuietHours && quietStart === quietEnd) {
+      showMsg(msg, "暂未保存：夜间暂停的起止整点不能相同（全天响应请关闭开关）", "warn");
+      return;
+    }
+  } else {
+    if (isInterval && quietEnabled && quietStart === quietEnd) {
+      showMsg(msg, "暂未保存：开始休息和恢复运行不能选同一个整点（全天运行请关闭开关）", "warn");
+      return;
+    }
+    if (state.cadence === "custom" && cronExpr.split(/\s+/).filter(Boolean).length !== 5) {
+      showMsg(msg, "暂未保存：自定义 Cron 需为 5 段（分 时 日 月 周），填完整后会自动保存", "warn");
+      return;
+    }
+    if (!Number.isInteger(idleMinutes) || idleMinutes < 0 || idleMinutes > 1440) {
+      showMsg(msg, "暂未保存：闲置等待时间需为 0-1440 之间的整数（分钟）", "warn");
+      return;
+    }
   }
-  if ($("select-model").value === "__custom__" && !model) {
-    showMsg(msg, "请填写自定义模型 ID，或切回预设模型", "err");
+
+  if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 50) {
+    showMsg(msg, "暂未保存：单次最多整理会话数需为 1-50 之间的整数", "warn");
     return;
   }
 
-  btn.disabled = true;
-  showMsg(msg, "正在保存...", "");
+  if (!timeZone || !/^[A-Za-z0-9_+\-/]+$/.test(timeZone)) {
+    showMsg(msg, "暂未保存：时区格式无效（示例：Asia/Shanghai），改好后会自动保存", "warn");
+    return;
+  }
+
+  if ($("select-model").value === "__custom__" && !model) {
+    showMsg(msg, "请输入自定义模型 ID，输入完成后自动保存生效", "warn");
+    return;
+  }
+
+  const cleanupChoice = $("select-session-cleanup").value;
+  const reuseConversation = cleanupChoice === "reuse";
+  const autoArchive = isAfterChat && cleanupChoice === "auto_archive";
+
+  state.autoSaveInFlight = true;
+  state.autoSaveQueued = false;
+  showMsg(msg, "正在自动保存...", "");
   try {
     const data = await callTool("save_schedule", {
+      triggerMode: state.triggerMode,
+      debounceSeconds,
+      triggerOnSwitch: $("switch-trigger-on-switch").checked,
+      autoArchive,
+      respectQuietHours,
       cadence: state.cadence,
       quietEnabled,
       quietStart,
       quietEnd,
       dailyHour: Number($("daily-hour").value),
       dailyMinute: Number($("daily-minute").value),
-      cronExpr: $("input-cron").value.trim(),
-      timeZone: $("input-tz").value.trim(),
+      cronExpr,
+      timeZone,
       model,
-      idleMinutes: Number($("input-idle-minutes").value),
-      maxSessions: Number($("input-max-sessions").value),
-      reuseConversation: $("select-reuse").value === "true",
+      idleMinutes,
+      maxSessions,
+      reuseConversation,
     });
-    $("input-cron").value = data.schedule.cronExpr;
-    state.savedModel = String(data.schedule.model || "").trim();
+    if (data && data.schedule && data.schedule.cronExpr && state.cadence !== "custom") {
+      $("input-cron").value = data.schedule.cronExpr;
+    }
+    state.savedModel = String((data && data.schedule && data.schedule.model) || "").trim();
     state.modelTouched = false;
-    renderSchedulePreview();
-    showMsg(msg, "已保存！后台调度器约 10 秒内自动热重载，状态条即将自动刷新。", "ok");
+    if (isAfterChat) {
+      renderAfterChatPreview();
+    } else {
+      renderSchedulePreview();
+    }
+    const now = new Date();
+    const hhmmss = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+    showMsg(msg, `已自动保存（${hhmmss}），后台服务约 10 秒内自动生效。`, "ok");
 
     if (state.reloadTimer) {
       clearTimeout(state.reloadTimer);
     }
     state.reloadTimer = setTimeout(refreshLiveStatusOnly, 11500);
   } catch (error) {
-    showMsg(msg, `保存失败：${error.message}`, "err");
+    showMsg(msg, `自动保存失败：${error.message}`, "err");
   } finally {
-    btn.disabled = false;
+    state.autoSaveInFlight = false;
+    if (state.autoSaveQueued) {
+      state.autoSaveQueued = false;
+      saveSchedule();
+    }
   }
 }
 
@@ -692,6 +961,9 @@ function formatBatchTime(isoText) {
 }
 
 function getTriggerMeta(trigger) {
+  if (trigger === "after_chat") {
+    return { label: "对话后自动", cls: "badge after-chat" };
+  }
   if (trigger === "manual") {
     return { label: "手动整理", cls: "badge manual" };
   }
@@ -1062,9 +1334,57 @@ function bindDomEvents() {
     tabBtn.addEventListener("click", () => switchTab(tabBtn.dataset.tab));
   }
 
-  for (const segBtn of document.querySelectorAll(".seg-btn")) {
-    segBtn.addEventListener("click", () => setCadenceUi(segBtn.dataset.cadence));
+  for (const modeCard of document.querySelectorAll(".mode-card")) {
+    modeCard.addEventListener("click", () =>
+      setTriggerModeUi(modeCard.dataset.triggerMode, { fromUserClick: true })
+    );
   }
+
+  for (const segBtn of document.querySelectorAll(".seg-btn")) {
+    segBtn.addEventListener("click", () =>
+      setCadenceUi(segBtn.dataset.cadence, { fromUserClick: true })
+    );
+  }
+
+  $("select-debounce").addEventListener("change", () => {
+    const isCustom = $("select-debounce").value === "__custom__";
+    $("custom-debounce-field").classList.toggle("hidden", !isCustom);
+    if (!isCustom) {
+      $("input-custom-debounce").value = $("select-debounce").value;
+    }
+    renderAfterChatPreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("input-custom-debounce").addEventListener("input", () => {
+    renderAfterChatPreview();
+    scheduleAutoSave(AUTO_SAVE_TYPING_DELAY_MS);
+  });
+  $("input-custom-debounce").addEventListener("blur", flushPendingAutoSave);
+
+  $("switch-trigger-on-switch").addEventListener("change", () => {
+    renderAfterChatPreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("switch-respect-quiet").addEventListener("change", () => {
+    renderAfterChatPreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("after-quiet-start").addEventListener("change", () => {
+    $("quiet-start").value = $("after-quiet-start").value;
+    renderAfterChatPreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("after-quiet-end").addEventListener("change", () => {
+    $("quiet-end").value = $("after-quiet-end").value;
+    renderAfterChatPreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("select-session-cleanup").addEventListener("change", () => {
+    if (state.triggerMode === "after_chat") {
+      renderAfterChatPreview();
+    }
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
 
   for (const chip of document.querySelectorAll(".chip")) {
     chip.addEventListener("click", () => {
@@ -1076,32 +1396,83 @@ function bindDomEvents() {
         $("quiet-enabled").checked = true;
         $("quiet-start").value = s;
         $("quiet-end").value = e;
+        $("after-quiet-start").value = s;
+        $("after-quiet-end").value = e;
       }
       renderSchedulePreview();
-      showMsg($("schedule-msg"), "已应用预设，点“保存全部设置并生效”即可写入。", "");
+      scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
     });
   }
 
   initTimeSelects();
 
-  $("quiet-enabled").addEventListener("change", renderSchedulePreview);
-  $("quiet-start").addEventListener("change", renderSchedulePreview);
-  $("quiet-end").addEventListener("change", renderSchedulePreview);
-  $("daily-hour").addEventListener("change", renderSchedulePreview);
-  $("daily-minute").addEventListener("change", renderSchedulePreview);
-  $("input-tz").addEventListener("input", renderSchedulePreview);
-  $("input-cron").addEventListener("input", renderSchedulePreview);
+  $("quiet-enabled").addEventListener("change", () => {
+    renderSchedulePreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("quiet-start").addEventListener("change", () => {
+    $("after-quiet-start").value = $("quiet-start").value;
+    renderSchedulePreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("quiet-end").addEventListener("change", () => {
+    $("after-quiet-end").value = $("quiet-end").value;
+    renderSchedulePreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("daily-hour").addEventListener("change", () => {
+    renderSchedulePreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("daily-minute").addEventListener("change", () => {
+    renderSchedulePreview();
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
+  });
+  $("input-tz").addEventListener("input", () => {
+    renderSchedulePreview();
+    scheduleAutoSave(AUTO_SAVE_TYPING_DELAY_MS);
+  });
+  $("input-tz").addEventListener("blur", flushPendingAutoSave);
+  $("input-cron").addEventListener("input", () => {
+    renderSchedulePreview();
+    scheduleAutoSave(AUTO_SAVE_TYPING_DELAY_MS);
+  });
+  $("input-cron").addEventListener("blur", flushPendingAutoSave);
+
+  $("input-idle-minutes").addEventListener("input", () =>
+    scheduleAutoSave(AUTO_SAVE_TYPING_DELAY_MS)
+  );
+  $("input-idle-minutes").addEventListener("blur", flushPendingAutoSave);
+  $("input-max-sessions").addEventListener("input", () =>
+    scheduleAutoSave(AUTO_SAVE_TYPING_DELAY_MS)
+  );
+  $("input-max-sessions").addEventListener("blur", flushPendingAutoSave);
 
   $("select-model").addEventListener("change", () => {
     state.modelTouched = true;
-    $("custom-model-field").classList.toggle("hidden", $("select-model").value !== "__custom__");
+    const isCustom = $("select-model").value === "__custom__";
+    $("custom-model-field").classList.toggle("hidden", !isCustom);
+    if (state.triggerMode === "after_chat") {
+      renderAfterChatPreview();
+    }
+    if (isCustom && !$("input-custom-model").value.trim()) {
+      showMsg($("schedule-msg"), "请输入自定义模型 ID，输入完成后自动保存生效", "warn");
+      $("input-custom-model").focus();
+      return;
+    }
+    scheduleAutoSave(AUTO_SAVE_CLICK_DELAY_MS);
   });
   $("input-custom-model").addEventListener("input", () => {
     state.modelTouched = true;
+    if (state.triggerMode === "after_chat") {
+      renderAfterChatPreview();
+    }
+    scheduleAutoSave(AUTO_SAVE_TYPING_DELAY_MS);
   });
+  $("input-custom-model").addEventListener("blur", flushPendingAutoSave);
   $("btn-refresh-models").addEventListener("click", () => loadAvailableModels(true));
 
-  $("btn-save-schedule").addEventListener("click", saveSchedule);
+  showMsg($("schedule-msg"), AUTO_SAVE_IDLE_HINT, "");
   $("btn-refresh").addEventListener("click", () => {
     loadOverview($("panel-memories").classList.contains("active"));
     if ($("panel-history").classList.contains("active")) {

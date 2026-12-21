@@ -27,6 +27,7 @@ import {
 } from "./memory_core.mjs";
 import {
   CONSOLIDATOR_SIDECAR_ID,
+  DEFAULT_AFTER_CHAT_MODEL,
   detectLocalTimezone,
   getConsolidatorSidecarPath,
   parseCurrentSchedule,
@@ -579,20 +580,40 @@ function parseSchedulerLogs(logsText, sidecarId) {
 }
 
 /**
- * 读取 Antigravity 官方文档定义的本地 sidecar 日志尾部（~/.gemini/antigravity/sidecar_data/.../logs/sidecar.log），
- * 当 stdio MCP 进程未注入 LS RPC 环境变量时，仍能准确展示定时整理器的状态、下次巡检时间与最近日志。
+ * 读取对话后自动整理常驻守护写出的实时运行快照（.daemon_status.json）。
  */
-function readLocalSidecarLogStatus(configDir) {
+function readDaemonStatusSnapshot(memoryRoot) {
+  const filePath = path.join(memoryRoot, ".daemon_status.json");
+  if (!fs.existsSync(filePath)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 读取 Antigravity 官方文档定义的本地 sidecar 日志尾部（~/.gemini/antigravity/sidecar_data/.../logs/sidecar.log），
+ * 当 stdio MCP 进程未注入 LS RPC 环境变量时，仍能准确展示后台整理器的状态、下次巡检时间与最近日志。
+ */
+function readLocalSidecarLogStatus(configDir, currentSchedule, daemonStatus) {
   const sidecarJsonPath = getConsolidatorSidecarPath(configDir, PLUGIN_ROOT);
   const discovered = fs.existsSync(sidecarJsonPath);
+  const triggerMode = (currentSchedule && currentSchedule.triggerMode) || "scheduled";
+
   if (!discovered) {
     return {
       available: true,
       source: "log_file",
       discovered: false,
+      triggerMode,
       enabled: false,
       status: "",
       lastError: "",
+      daemonStatus: triggerMode === "after_chat" ? daemonStatus : null,
       recentLogs: [],
     };
   }
@@ -606,13 +627,17 @@ function readLocalSidecarLogStatus(configDir) {
     "sidecar.log"
   );
   if (!fs.existsSync(logPath)) {
+    const daemonAlive =
+      triggerMode === "after_chat" && Boolean(daemonStatus && daemonStatus.running);
     return {
       available: true,
       source: "log_file",
       discovered: true,
-      enabled: false,
-      status: "",
+      triggerMode,
+      enabled: daemonAlive,
+      status: daemonAlive ? "SIDECAR_STATUS_RUNNING" : "",
       lastError: "",
+      daemonStatus: triggerMode === "after_chat" ? daemonStatus : null,
       recentLogs: [],
     };
   }
@@ -633,6 +658,7 @@ function readLocalSidecarLogStatus(configDir) {
       available: true,
       source: "log_file",
       discovered: true,
+      triggerMode,
       enabled: running,
       status: running ? "SIDECAR_STATUS_RUNNING" : "SIDECAR_STATUS_STOPPED",
       lastError: "",
@@ -640,6 +666,7 @@ function readLocalSidecarLogStatus(configDir) {
       activeSchedule: parsed.activeSchedule,
       nextRunUtc: parsed.nextRunUtc,
       willRunByUtc: parsed.willRunByUtc,
+      daemonStatus: triggerMode === "after_chat" ? daemonStatus : null,
       recentLogs: parsed.recentLogs,
     };
   } catch {
@@ -647,9 +674,11 @@ function readLocalSidecarLogStatus(configDir) {
       available: false,
       source: "log_file",
       discovered: true,
+      triggerMode,
       enabled: false,
       status: "",
       lastError: "",
+      daemonStatus: triggerMode === "after_chat" ? daemonStatus : null,
       recentLogs: [],
     };
   }
@@ -657,6 +686,11 @@ function readLocalSidecarLogStatus(configDir) {
 
 async function fetchLiveAutomationStatus() {
   const configDir = getConfigDir();
+  const memoryRoot = getMemoryRoot();
+  const currentSchedule = parseCurrentSchedule(configDir, memoryRoot, PLUGIN_ROOT);
+  const triggerMode = currentSchedule.triggerMode || "scheduled";
+  const daemonStatus = triggerMode === "after_chat" ? readDaemonStatusSnapshot(memoryRoot) : null;
+
   if (parseLsAddress()) {
     try {
       const resp = await postLsJson("/exa.language_server_pb.LanguageServerService/GetSidecars", {});
@@ -668,9 +702,11 @@ async function fetchLiveAutomationStatus() {
           available: true,
           source: "ls_rpc",
           discovered: false,
+          triggerMode,
           enabled: false,
           status: "",
           lastError: "",
+          daemonStatus,
           recentLogs: [],
         };
       }
@@ -682,6 +718,7 @@ async function fetchLiveAutomationStatus() {
         available: true,
         source: "ls_rpc",
         discovered: true,
+        triggerMode,
         enabled,
         status,
         lastError,
@@ -689,6 +726,7 @@ async function fetchLiveAutomationStatus() {
         activeSchedule: "",
         nextRunUtc: "",
         willRunByUtc: "",
+        daemonStatus,
         recentLogs: [],
       };
 
@@ -711,7 +749,7 @@ async function fetchLiveAutomationStatus() {
     }
   }
 
-  return readLocalSidecarLogStatus(configDir);
+  return readLocalSidecarLogStatus(configDir, currentSchedule, daemonStatus);
 }
 
 /* ========================= 检查与无损更新 ========================= */
@@ -1211,13 +1249,55 @@ function handleSaveSchedule(data) {
     throw new Error("时区格式无效，示例：Asia/Shanghai 或 UTC");
   }
 
+  const triggerMode = String(data.triggerMode || "scheduled").trim().toLowerCase();
   let cadence = String(data.cadence || "").trim().toLowerCase();
   if (!cadence) {
     cadence = String(data.mode || "quiet") === "custom" ? "custom" : "hourly";
   }
 
+  const quietStart = Number(data.quietStart ?? 21);
+  const quietEnd = Number(data.quietEnd ?? 8);
+  const respectQuietHours = Boolean(data.respectQuietHours);
+
   let scheduleInfo;
-  if (cadence === "custom") {
+  if (triggerMode === "after_chat") {
+    // 对话后模式下校验可选夜间暂停时段，同时尽量保留用户的定时偏好
+    if (respectQuietHours) {
+      if (
+        !Number.isInteger(quietStart) ||
+        !Number.isInteger(quietEnd) ||
+        quietStart < 0 ||
+        quietStart > 23 ||
+        quietEnd < 0 ||
+        quietEnd > 23 ||
+        quietStart === quietEnd
+      ) {
+        throw new Error("夜间暂停的起止小时必须是 0-23 且不能相同");
+      }
+    }
+    try {
+      if (cadence === "custom" && String(data.cronExpr || "").trim()) {
+        scheduleInfo = resolveScheduleConfig({ cron: String(data.cronExpr || "").trim() });
+      } else if (cadence === "daily") {
+        scheduleInfo = resolveScheduleConfig({
+          cadence: "daily",
+          dailyHour: Number(data.dailyHour ?? 20),
+          dailyMinute: Number(data.dailyMinute ?? 0),
+        });
+      } else if (!data.quietEnabled) {
+        scheduleInfo = resolveScheduleConfig({ cadence, quietHours: "off" });
+      } else {
+        scheduleInfo = resolveScheduleConfig({ cadence, quietHours: `${quietStart}-${quietEnd}` });
+      }
+    } catch {
+      scheduleInfo = resolveScheduleConfig({ cadence: "hourly", quietHours: "21-8" });
+    }
+    scheduleInfo.uiMeta = {
+      ...(scheduleInfo.uiMeta || {}),
+      quietStart: Number.isInteger(quietStart) ? quietStart : 21,
+      quietEnd: Number.isInteger(quietEnd) ? quietEnd : 8,
+    };
+  } else if (cadence === "custom") {
     scheduleInfo = resolveScheduleConfig({ cron: String(data.cronExpr || "").trim() });
   } else if (cadence === "daily") {
     scheduleInfo = resolveScheduleConfig({
@@ -1228,19 +1308,29 @@ function handleSaveSchedule(data) {
   } else if (!data.quietEnabled) {
     scheduleInfo = resolveScheduleConfig({ cadence, quietHours: "off" });
   } else {
-    const start = Number(data.quietStart);
-    const end = Number(data.quietEnd);
-    if (!Number.isInteger(start) || !Number.isInteger(end)) {
+    if (!Number.isInteger(quietStart) || !Number.isInteger(quietEnd)) {
       throw new Error("夜间免打扰起止小时必须是 0-23 的整数");
     }
-    scheduleInfo = resolveScheduleConfig({ cadence, quietHours: `${start}-${end}` });
+    scheduleInfo = resolveScheduleConfig({ cadence, quietHours: `${quietStart}-${quietEnd}` });
   }
 
+  const modelValue =
+    data.model === undefined || data.model === null
+      ? triggerMode === "after_chat"
+        ? DEFAULT_AFTER_CHAT_MODEL
+        : ""
+      : String(data.model);
+
   const written = writeAutomationConfig(configDir, PLUGIN_ROOT, memoryRoot, scheduleInfo, timeZone, {
-    model: data.model,
+    triggerMode,
+    model: modelValue,
     idleMinutes: data.idleMinutes,
     maxSessions: data.maxSessions,
     reuseConversation: data.reuseConversation,
+    debounceSeconds: data.debounceSeconds,
+    triggerOnSwitch: data.triggerOnSwitch,
+    autoArchive: data.autoArchive,
+    respectQuietHours,
   });
 
   return {
@@ -1370,6 +1460,11 @@ const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        triggerMode: { type: "string" },
+        debounceSeconds: { type: "number" },
+        triggerOnSwitch: { type: "boolean" },
+        autoArchive: { type: "boolean" },
+        respectQuietHours: { type: "boolean" },
         cadence: { type: "string" },
         quietEnabled: { type: "boolean" },
         quietStart: { type: "number" },
@@ -1459,10 +1554,15 @@ async function executeTool(name, args) {
   if (name === "open_memory_anchor") {
     const overview = await buildOverviewPayload();
     const st = overview.status;
+    const sc = overview.schedule || {};
+    const modeSummary =
+      sc.triggerMode === "after_chat"
+        ? `每次对话后自动整理（停手 ${sc.debounceSeconds} 秒，模型 ${sc.model || "flash_lite"}）`
+        : `定时批量（${sc.timeZone} ${sc.cronExpr}）`;
     const summaryText =
       `Memory Anchor v${overview.plugin.version}｜待整理会话：${st.pendingCount}｜` +
       `已整理会话：${st.processedCount}｜项目记忆：${st.projectMemoryCount}｜` +
-      `当前排期：${overview.schedule.timeZone} ${overview.schedule.cronExpr}`;
+      `当前模式：${modeSummary}`;
     return {
       content: [{ type: "text", text: summaryText }],
       structuredContent: overview,
@@ -1700,6 +1800,15 @@ function startStdioServer() {
     crlfDelay: Infinity,
   });
 
+  let inflightCount = 0;
+  let inputClosed = false;
+
+  function exitIfDrained() {
+    if (inputClosed && inflightCount === 0) {
+      process.exit(0);
+    }
+  }
+
   rl.on("line", (rawLine) => {
     const line = rawLine.trim();
     if (!line) {
@@ -1712,13 +1821,20 @@ function startStdioServer() {
       sendError(null, -32700, "JSON 解析失败");
       return;
     }
-    handleJsonRpcMessage(parsed).catch((err) => {
-      process.stderr.write(`[memory-anchor mcp] 未捕获异常: ${err?.stack || err}\n`);
-    });
+    inflightCount += 1;
+    handleJsonRpcMessage(parsed)
+      .catch((err) => {
+        process.stderr.write(`[memory-anchor mcp] 未捕获异常: ${err?.stack || err}\n`);
+      })
+      .finally(() => {
+        inflightCount -= 1;
+        exitIfDrained();
+      });
   });
 
   rl.on("close", () => {
-    process.exit(0);
+    inputClosed = true;
+    exitIfDrained();
   });
 }
 

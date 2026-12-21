@@ -6,10 +6,11 @@
 
 - **开机自动带小抄（`SessionStart` 钩子）**：每次开启新对话，自动把精简版摘要（`memory_summary.md`）注入上下文，并附上当前工作区的专属记忆指针。
 - **下班毫秒级排队（`Stop` 钩子）**：每轮对话结束仅花极短时间登记会话元数据到待整理队列，绝不拖慢聊天，同时自动跳过整理任务本身防止死循环。
-- **左侧常驻管理中心 & 右侧辅助栏（官方 MCP App）**：在 Antigravity 桌面端左侧导航栏（`Automations`、`Plugins` 下方）直接提供常驻 **`Memory Anchor`** 按钮一键打开全宽管理页（也支持从右侧栏 `+` 号或 `Plugins` 菜单打开）。一站式管理后台定时频率（每小时 / 每 2 小时 / 每 4 小时 / 每天定时 / 自定义 Cron）、夜间免打扰时段（带 24 小时预览条）、整理模型（自动同步当前账号可用的 `Gemini Helium` / `Hydrogen` / `Carbon` / `Neon` / `Orchestrator` / `Claude` 模型，同时保留 `flash_lite` / `flash` / `pro` 自动档位）、闲置等待时间、单批会话上限、会话复用策略，按批次查看历次整理记录与提炼笔记（支持一键复制会话 ID、点击更新的文件标签直达编辑），查看调度器运行状态与日志，并在线检查更新和编辑本地记忆文件。
-- **后台零消耗门卫 + 两步脱敏整理（定时自动化 + 技能手册）**：
-  - **门卫预检（`consolidation_gate.mjs`）**：每次到点先花极短时间纯本地检查有没有达到闲置条件的新对话——**没有就直接退出，不启动任何会话、零额度消耗**；有才拉起整理会话；
-  - **Phase 1**：只扫闲置超过 15 分钟的新对话，自动用正则涂黑密码、API Key、Token 与私钥为 `[REDACTED_SECRET]`，再做二次把关提取有长期价值的经验；
+- **左侧常驻管理中心 & 右侧辅助栏（官方 MCP App）**：在 Antigravity 桌面端左侧导航栏（`Automations`、`Plugins` 下方）直接提供常驻 **`Memory Anchor`** 按钮一键打开全宽管理页（也支持从右侧栏 `+` 号或 `Plugins` 菜单打开）。一站式切换 **「每次对话后自动整理（轻快实时）」** 与 **「按时间表定期批量整理」** 两种模式，自由调节停手等待时间（30 秒 / 1 分钟 / 2 分钟 / 5 分钟 / 10 分钟 / 自定义）、切对话立即触发、完成后自动归档、定时频率、夜间免打扰时段、整理模型（默认轻快档 `flash_lite`，并自动同步当前账号可用的 `Gemini Helium` / `Hydrogen` / `Carbon` / `Neon` / `Orchestrator` / `Claude` 模型随时切换），按批次查看历次整理记录与提炼笔记，实时查看后台状态与日志，并在线检查更新和编辑本地记忆文件。
+- **双模式零消耗后台整理 + 两步脱敏整理（内置 Sidecar + 技能手册）**：
+  - **每次对话后实时守护（`consolidation_daemon.mjs`）**：后台零模型消耗监听待整理队列，同场多轮续聊自动重置倒计时；停手达到用户设定时间或切换到新对话时（自动避开仍在运行的多窗口对话），立即调用轻快模型精准整理刚才那一场，并支持整理完自动归档隐藏后台会话防刷屏；
+  - **按时间表零消耗门卫（`consolidation_gate.mjs`）**：每次到点先花极短时间纯本地检查有没有达到闲置条件的新对话——**没有就直接退出，不启动任何会话、零额度消耗**；有才拉起整理会话；
+  - **Phase 1**：自动用正则涂黑密码、API Key、Token 与私钥为 `[REDACTED_SECRET]`，再做二次把关提取有长期价值的经验；
   - **Phase 2**：与旧记忆对账——重复的合并、冲突的以新纠旧、跨项目与单项目严格隔离，并刷新精简摘要。
 
 ---
@@ -68,10 +69,14 @@ node "$HOME\.gemini\config\plugins\memory-anchor\scripts\deploy.mjs" --setup-aut
 
 部署完成后，定时整理已内置于插件中（不会在 Automations 列表多出独立条目）。如首次安装因权限审查使插件处于待启用状态，到 **Customizations > Installed** 打开 **`memory-anchor`** 点一下启用即可。
 
-### 常用部署参数（支持随时手动调整夜间免打扰）
+### 常用部署参数（支持随时切换“每次对话后”或“按时间表”模式）
 
-- 修改夜间免打扰时段（默认 `21-8`，即 21:00 到次日 8:00 不自动运行；传 `off` 可切回全天运行）：
-  `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --quiet-hours "23-8"`
+- 切换为 **每次对话后自动整理**（默认轻快档 `flash_lite`，停手 2 分钟或切新对话时触发，完成后自动归档后台会话）：
+  `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --trigger-mode after_chat --debounce-seconds 120 --model "flash_lite"`
+- 自定义对话后整理等待时间与具体模型（例如停手 1 分钟、使用 `gemini-helium-low`，并开启夜间暂停）：
+  `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --trigger-mode after_chat --debounce-seconds 60 --model "gemini-helium-low" --respect-quiet-hours --quiet-hours "23-8"`
+- 切回 **按时间表定期批量整理** 并修改夜间免打扰时段（默认 `21-8`，即 21:00 到次日 8:00 不自动运行；传 `off` 可切回全天运行）：
+  `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --trigger-mode scheduled --quiet-hours "23-8"`
 - 直接指定允许自动运行的白天小时段（例如每天 9:00-22:00 整点运行）：
   `node ~/.gemini/config/plugins/memory-anchor/scripts/deploy.mjs --setup-automation-only --active-hours "9-22"`
 - 直接自定义完整 5 段 cron 表达式（优先级最高，例如每天 20:00 运行一次）：

@@ -15,6 +15,7 @@ import {
   getMemoryRoot,
   makeProjectSlug,
   readStdinJson,
+  writeJsonAtomic,
   writeStdoutJson,
 } from "./memory_core.mjs";
 
@@ -62,6 +63,20 @@ function main() {
     primaryWorkspace = String(event.workspacePaths[0] || "");
   } else if (event.cwd) {
     primaryWorkspace = String(event.cwd);
+  }
+
+  // 轻量登记当前最新开启的会话 ID，供“每次对话后自动整理”守护识别切换新对话信号
+  const conversationId = String(event.conversationId || "").trim();
+  if (conversationId) {
+    try {
+      writeJsonAtomic(path.join(memoryRoot, ".active_session.json"), {
+        conversationId,
+        startedAtMs: Date.now(),
+        workspacePath: primaryWorkspace,
+      });
+    } catch {
+      // 忽略写入异常，绝不阻塞新对话启动
+    }
   }
 
   let projectNotePath = "";

@@ -13,12 +13,20 @@
  * 4. 在独立临时目录跑一遍端到端自检，确认启动钩子、结束钩子、门卫脚本和密钥脱敏全部正常。
  *
  * 常用选项：
+ *   --trigger-mode "after_chat" 设置触发模式（scheduled: 定时批量 / after_chat: 每次对话后自动整理）
+ *   --debounce-seconds 120      对话后模式下，停手多少秒开始整理（15-3600，默认 120）
+ *   --trigger-on-switch         对话后模式下，切到新对话时立刻整理上一场（默认开启）
+ *   --no-trigger-on-switch      关闭切对话立即触发，仅按停手等待时间触发
+ *   --auto-archive              对话后模式下，整理完成后自动归档后台会话（默认开启）
+ *   --no-auto-archive           关闭自动归档，保留后台整理会话
+ *   --respect-quiet-hours       对话后模式下，夜间免打扰时段内暂停自动整理
+ *   --no-respect-quiet-hours    对话后模式下，全天响应刚结束的对话（默认）
  *   --quiet-hours "21-8"        设置夜间免打扰时段（默认 21-8；传 off 表示全天运行）
  *   --active-hours "8-20"       直接设置允许自动运行的小时段（如 8-20、9-22）
  *   --cadence "hourly"          设置运行频率（hourly / every_2h / every_4h / daily）
  *   --cron "0 8-20 * * *"       直接自定义完整 5 段 cron 表达式（优先级最高）
- *   --model "flash"             指定整理模型（default / flash_lite / flash / pro 或自定义模型名）
- *   --idle-minutes 15           会话闲置多少分钟后再整理（默认 15）
+ *   --model "flash_lite"        指定整理模型（default / flash_lite / flash / pro 或自定义模型名）
+ *   --idle-minutes 15           定时模式下，会话闲置多少分钟后再整理（默认 15）
  *   --max-sessions 10           单次最多整理多少场会话（默认 10）
  *   --reuse-conversation        开启复用同一个整理会话
  *   --no-reuse-conversation     关闭复用（恢复每次新建独立整理会话）
@@ -35,12 +43,17 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  extractConversationIdFromOutput,
+} from "./consolidation_runner.mjs";
+import {
   ensureMemoryVaultInitialized,
   getMemoryRoot,
   writeStdoutJson,
 } from "./memory_core.mjs";
 import {
   CONSOLIDATOR_SIDECAR_ID,
+  DEFAULT_AFTER_CHAT_MODEL,
+  DEFAULT_TRIGGER_MODE,
   PLUGIN_NAME,
   detectLocalTimezone,
   parseCurrentSchedule,
@@ -85,13 +98,20 @@ function isSameDirectory(pathA, pathB) {
 }
 
 /**
- * 合并“本机已有定时配置”与“本次命令行显式传入的参数”，实现无损升级。
+ * 合并“本机已有配置”与“本次命令行显式传入的参数”，实现双模式无损升级。
  */
 function mergeScheduleAndStrategy(options, existing) {
   const keepExisting = existing.exists && !options.resetDefaults;
   const hasScheduleOverride = Boolean(
     options.cron || options.cadence || options.quietHours || options.activeHours
   );
+  const hasModeOverride = Boolean(options.triggerMode);
+
+  const triggerMode = options.triggerMode
+    ? options.triggerMode
+    : keepExisting
+      ? existing.triggerMode || DEFAULT_TRIGGER_MODE
+      : DEFAULT_TRIGGER_MODE;
 
   let scheduleInput;
   if (hasScheduleOverride || !keepExisting) {
@@ -118,8 +138,21 @@ function mergeScheduleAndStrategy(options, existing) {
 
   const timeZone = options.tz || (keepExisting ? existing.timeZone : "") || detectLocalTimezone();
 
+  // 首次切换或初始化到 after_chat 且未指定模型时，自动使用轻快默认模型 flash_lite
+  let modelValue;
+  if (options.modelProvided) {
+    modelValue = options.model;
+  } else if (keepExisting && existing.model) {
+    modelValue = existing.model;
+  } else if (triggerMode === "after_chat") {
+    modelValue = DEFAULT_AFTER_CHAT_MODEL;
+  } else {
+    modelValue = "";
+  }
+
   const strategyInput = {
-    model: options.modelProvided ? options.model : keepExisting ? existing.model : "",
+    triggerMode,
+    model: modelValue,
     idleMinutes:
       options.idleMinutes !== undefined
         ? options.idleMinutes
@@ -138,13 +171,37 @@ function mergeScheduleAndStrategy(options, existing) {
         : keepExisting
           ? existing.reuseConversation
           : false,
+    debounceSeconds:
+      options.debounceSeconds !== undefined
+        ? options.debounceSeconds
+        : keepExisting
+          ? existing.debounceSeconds
+          : undefined,
+    triggerOnSwitch:
+      options.triggerOnSwitch !== undefined
+        ? options.triggerOnSwitch
+        : keepExisting
+          ? existing.triggerOnSwitch
+          : undefined,
+    autoArchive:
+      options.autoArchive !== undefined
+        ? options.autoArchive
+        : keepExisting
+          ? existing.autoArchive
+          : undefined,
+    respectQuietHours:
+      options.respectQuietHours !== undefined
+        ? options.respectQuietHours
+        : keepExisting
+          ? existing.respectQuietHours
+          : undefined,
   };
 
   return {
     scheduleInfo: resolveScheduleConfig(scheduleInput),
     timeZone,
     strategyInput,
-    preservedExistingConfig: keepExisting && !hasScheduleOverride,
+    preservedExistingConfig: keepExisting && !hasScheduleOverride && !hasModeOverride,
   };
 }
 
@@ -271,6 +328,142 @@ function runSelfTest(installedPluginDir) {
       throw new Error(`gate 跳过返回异常: ${gateSkipRes.stdout}`);
     }
 
+    // 校验“每次对话后自动整理”守护：防抖等待 -> 切新对话立即放行 -> 单场精准 prepare/complete
+    const daemonPath = path.join(installedPluginDir, "scripts", "consolidation_daemon.mjs");
+    const fakeAfterTranscript = path.join(tempRoot, "fake_after_chat.jsonl");
+    fs.writeFileSync(fakeAfterTranscript, `${fakeLines.join("\n")}\n`, "utf8");
+    const afterStopInput = JSON.stringify({
+      conversationId: "selftest-after-1",
+      transcriptPath: fakeAfterTranscript,
+      workspacePaths: [installedPluginDir],
+      cwd: installedPluginDir,
+      lastUserInput: "测试对话后自动整理",
+      terminationReason: "NO_TOOL_CALL",
+    });
+    const afterStopRes = spawnSync(
+      process.execPath,
+      [path.join(installedPluginDir, "scripts", "session_stop_hook.mjs")],
+      { cwd: installedPluginDir, env, input: afterStopInput, encoding: "utf8" }
+    );
+    if (afterStopRes.status !== 0) {
+      throw new Error(`after_chat Stop 自检失败: ${afterStopRes.stderr || afterStopRes.stdout}`);
+    }
+
+    const daemonWaitRes = spawnSync(
+      process.execPath,
+      [daemonPath, "--once", "--dry-run", "--debounce-seconds", "120", "--model", "flash_lite"],
+      { cwd: installedPluginDir, env, encoding: "utf8" }
+    );
+    if (daemonWaitRes.status !== 0) {
+      throw new Error(`daemon 防抖自检失败: ${daemonWaitRes.stderr || daemonWaitRes.stdout}`);
+    }
+    const daemonWaitJson = JSON.parse(daemonWaitRes.stdout);
+    if (daemonWaitJson.action !== "wait" || daemonWaitJson.waitingCount !== 1) {
+      throw new Error(`daemon 防抖返回异常: ${daemonWaitRes.stdout}`);
+    }
+
+    // 把上一场活跃时间回调 5 秒，再模拟新开另一场对话触发 SessionStart，验证“切对话立即触发”
+    const afterPendingFile = path.join(tempRoot, "pending", "selftest-after-1.json");
+    const afterPendingMeta = JSON.parse(fs.readFileSync(afterPendingFile, "utf8"));
+    afterPendingMeta.updatedAt = Date.now() / 1000 - 5;
+    fs.writeFileSync(afterPendingFile, `${JSON.stringify(afterPendingMeta, null, 2)}\n`, "utf8");
+
+    const switchStartInput = JSON.stringify({
+      conversationId: "selftest-after-2",
+      workspacePaths: [installedPluginDir],
+      cwd: installedPluginDir,
+    });
+    const switchStartRes = spawnSync(
+      process.execPath,
+      [path.join(installedPluginDir, "scripts", "session_start_hook.mjs")],
+      { cwd: installedPluginDir, env, input: switchStartInput, encoding: "utf8" }
+    );
+    if (switchStartRes.status !== 0) {
+      throw new Error(`切对话 SessionStart 自检失败: ${switchStartRes.stderr || switchStartRes.stdout}`);
+    }
+
+    const daemonLaunchRes = spawnSync(
+      process.execPath,
+      [
+        daemonPath,
+        "--once",
+        "--dry-run",
+        "--debounce-seconds",
+        "120",
+        "--trigger-on-switch",
+        "--model",
+        "flash_lite",
+      ],
+      { cwd: installedPluginDir, env, encoding: "utf8" }
+    );
+    if (daemonLaunchRes.status !== 0) {
+      throw new Error(`daemon 切对话触发自检失败: ${daemonLaunchRes.stderr || daemonLaunchRes.stdout}`);
+    }
+    const daemonLaunchJson = JSON.parse(daemonLaunchRes.stdout);
+    if (
+      daemonLaunchJson.action !== "launch" ||
+      !Array.isArray(daemonLaunchJson.conversationIds) ||
+      daemonLaunchJson.conversationIds[0] !== "selftest-after-1" ||
+      daemonLaunchJson.model !== "flash_lite"
+    ) {
+      throw new Error(`daemon 切对话触发返回异常: ${daemonLaunchRes.stdout}`);
+    }
+
+    const targetedPrepRes = spawnSync(
+      process.execPath,
+      [helperPath, "prepare", "--conversation-ids", "selftest-after-1", "--trigger", "after_chat"],
+      { cwd: installedPluginDir, env, encoding: "utf8" }
+    );
+    if (targetedPrepRes.status !== 0) {
+      throw new Error(`精准 prepare 自检失败: ${targetedPrepRes.stderr || targetedPrepRes.stdout}`);
+    }
+    const targetedPrepJson = JSON.parse(targetedPrepRes.stdout);
+    if (targetedPrepJson.status !== "ready" || targetedPrepJson.count !== 1) {
+      throw new Error(`精准 prepare 返回异常: ${targetedPrepRes.stdout}`);
+    }
+
+    const targetedCompRes = spawnSync(process.execPath, [helperPath, "complete", "--all-staged"], {
+      cwd: installedPluginDir,
+      env,
+      encoding: "utf8",
+    });
+    if (targetedCompRes.status !== 0) {
+      throw new Error(`精准 complete 自检失败: ${targetedCompRes.stderr || targetedCompRes.stdout}`);
+    }
+    const historyText = fs.readFileSync(path.join(tempRoot, "history.jsonl"), "utf8");
+    if (!historyText.includes('"trigger":"after_chat"')) {
+      throw new Error("history.jsonl 未记录 after_chat 触发来源");
+    }
+
+    // 校验 agentapi 回执单解析：不能误抓 prompt 中的用户对话编号，必须精准提取新建后台整理会话 ID
+    const userConvId = "3dafe49b-a946-495b-8bc8-2a10b3d1c43a";
+    const jobConvId = "b48907f5-e528-45d4-b7cf-42c6dce41eb1";
+    const sampleResponseJson = JSON.stringify({
+      response: {
+        newConversation: {
+          prompt: `[MEMORY_CONSOLIDATION_JOB] prepare --conversation-ids ${userConvId} --trigger after_chat`,
+          conversationId: jobConvId,
+        },
+      },
+    });
+    if (extractConversationIdFromOutput(sampleResponseJson, [userConvId]) !== jobConvId) {
+      throw new Error("extractConversationIdFromOutput 未能正确提取 response.newConversation.conversationId");
+    }
+    const missingIdJson = JSON.stringify({
+      response: {
+        newConversation: {
+          prompt: `[MEMORY_CONSOLIDATION_JOB] prepare --conversation-ids ${userConvId} --trigger after_chat`,
+        },
+      },
+    });
+    if (extractConversationIdFromOutput(missingIdJson, [userConvId]) !== "") {
+      throw new Error("extractConversationIdFromOutput 在缺少 ID 字段时误抓了 prompt 中的用户对话 ID");
+    }
+    const plainTextOutput = `target=${userConvId} created=${jobConvId}`;
+    if (extractConversationIdFromOutput(plainTextOutput, [userConvId]) !== jobConvId) {
+      throw new Error("extractConversationIdFromOutput 纯文本回退未正确跳过被排除的目标对话 ID");
+    }
+
     // 额外校验 MCP App 服务端能正常完成初始化握手、暴露左侧 global 入口并读取打包后的 HTML
     const mcpServerPath = path.join(installedPluginDir, "scripts", "mcp_app_server.mjs");
     const mcpLines = [
@@ -331,6 +524,11 @@ function runSelfTest(installedPluginDir) {
 
 function parseDeployArgs(argv) {
   const options = {
+    triggerMode: "",
+    debounceSeconds: undefined,
+    triggerOnSwitch: undefined,
+    autoArchive: undefined,
+    respectQuietHours: undefined,
     cron: "",
     cadence: "",
     quietHours: "",
@@ -361,6 +559,24 @@ function parseDeployArgs(argv) {
       options.reuseConversation = true;
     } else if (arg === "--no-reuse-conversation") {
       options.reuseConversation = false;
+    } else if (arg === "--trigger-on-switch") {
+      options.triggerOnSwitch = true;
+    } else if (arg === "--no-trigger-on-switch") {
+      options.triggerOnSwitch = false;
+    } else if (arg === "--auto-archive") {
+      options.autoArchive = true;
+    } else if (arg === "--no-auto-archive") {
+      options.autoArchive = false;
+    } else if (arg === "--respect-quiet-hours") {
+      options.respectQuietHours = true;
+    } else if (arg === "--no-respect-quiet-hours") {
+      options.respectQuietHours = false;
+    } else if (arg === "--trigger-mode" && argv[i + 1] !== undefined) {
+      options.triggerMode = String(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--debounce-seconds" && argv[i + 1] !== undefined) {
+      options.debounceSeconds = Number(argv[i + 1]);
+      i += 1;
     } else if (arg === "--cron" && argv[i + 1] !== undefined) {
       options.cron = String(argv[i + 1]);
       i += 1;
@@ -469,11 +685,12 @@ function main() {
         ? {
             sidecarId: CONSOLIDATOR_SIDECAR_ID,
             sidecarPath: automationResult.sidecarPath,
+            triggerMode: automationResult.triggerMode,
             schedule: automationResult.scheduleString,
             scheduleSummary: automationResult.summaryLabel,
             strategy: automationResult.strategy,
             removedLegacyStandalone: automationResult.removedLegacyStandalone,
-            note: "定时整理已内置于 memory-anchor 插件中（不占用 Automations 列表）；其启停随插件本身控制，如首次启用触发权限审查，请在插件管理页确认启用即可。",
+            note: "后台整理已内置于 memory-anchor 插件中（支持“每次对话后自动整理”与“按时间表定期批量整理”随时切换，不占用 Automations 列表）；启停随插件本身控制。",
           }
         : null,
       selfTest,

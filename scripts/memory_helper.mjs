@@ -394,11 +394,18 @@ function handlePrepare(memoryRoot, options) {
 
   const excludeConvId =
     options.excludeConversationId || (process.env.ANTIGRAVITY_CONVERSATION_ID || "").trim();
+  const targetedIds = options.conversationIds
+    ? options.conversationIds
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean)
+    : [];
 
   const candidates = scanEligiblePendingSessions(memoryRoot, {
     idleMinutes: options.idleMinutes,
     force: options.force,
     excludeConversationId: excludeConvId,
+    onlyConversationIds: targetedIds,
   });
 
   if (candidates.length === 0) {
@@ -656,7 +663,10 @@ function parseCliArgs(argv) {
     } else if (arg === "--trigger" && argv[i + 1] !== undefined) {
       options.trigger = String(argv[i + 1]);
       i += 1;
-    } else if (arg === "--conversation-ids" && argv[i + 1] !== undefined) {
+    } else if (
+      (arg === "--conversation-ids" || arg === "--conversation-id") &&
+      argv[i + 1] !== undefined
+    ) {
       options.conversationIds = String(argv[i + 1]);
       i += 1;
     }
