@@ -588,6 +588,21 @@
     return "通用对话";
   }
 
+  function openOriginalConversation(conversationId, btn) {
+    if (!conversationId) {
+      return;
+    }
+    if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.toggleConversation === "function") {
+      window.sidecar.ui.toggleConversation(conversationId);
+      return;
+    }
+    const prevText = btn.textContent;
+    btn.textContent = "需在桌面端打开";
+    setTimeout(() => {
+      btn.textContent = prevText;
+    }, 2000);
+  }
+
   async function jumpToMemoryFile(fileKey) {
     state.currentFileKey = fileKey;
     state.dirty = false;
@@ -778,6 +793,16 @@
         right.className = "batch-badges";
         const previewPre = document.createElement("pre");
         previewPre.className = "raw-preview hidden";
+
+        if (s.conversationId) {
+          const jumpBtn = document.createElement("button");
+          jumpBtn.type = "button";
+          jumpBtn.className = "ghost-btn sm";
+          jumpBtn.textContent = "跳转对话";
+          jumpBtn.title = `打开原对话 ${s.conversationId}`;
+          jumpBtn.addEventListener("click", () => openOriginalConversation(s.conversationId, jumpBtn));
+          right.appendChild(jumpBtn);
+        }
 
         if (s.rawExists && s.rawMemoryFile) {
           const rawBtn = document.createElement("button");
