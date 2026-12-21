@@ -235,3 +235,194 @@ export function redactSecrets(text) {
   result = result.replace(KV_SECRET_PATTERN, "$1[REDACTED_SECRET]");
   return result;
 }
+
+/**
+ * 读取已处理会话状态文件（state.json）；不存在或损坏时返回默认结构。
+ */
+export function loadMemoryState(memoryRoot) {
+  const statePath = path.join(memoryRoot, "state.json");
+  if (!fs.existsSync(statePath)) {
+    return { version: 1, lastConsolidatedAt: "", processed: {} };
+  }
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (parsed && typeof parsed === "object" && parsed.processed && typeof parsed.processed === "object") {
+      return parsed;
+    }
+  } catch {
+    // 文件损坏时退回干净结构，避免阻塞后续整理
+  }
+  return { version: 1, lastConsolidatedAt: "", processed: {} };
+}
+
+/**
+ * 检查当前是否存在尚未过期的活跃整理锁（不创建也不删除锁）。
+ */
+export function isConsolidationLocked(memoryRoot) {
+  const lockPath = path.join(memoryRoot, ".consolidate.lock");
+  if (!fs.existsSync(lockPath)) {
+    return false;
+  }
+
+  const nowMs = Date.now();
+  try {
+    const lockData = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    const createdAtMs = Number(lockData.createdAtMs || 0);
+    return nowMs - createdAtMs < LOCK_STALE_MS;
+  } catch {
+    try {
+      const stat = fs.statSync(lockPath);
+      return nowMs - stat.mtimeMs < LOCK_STALE_MS;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
+ * 去掉 USER_INPUT 中的系统附加元数据标签，只保留用户真正提出的内容。
+ */
+export function cleanUserInput(rawContent) {
+  if (!rawContent) {
+    return "";
+  }
+  const text = String(rawContent);
+  const match = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+  if (match) {
+    return match[1].trim();
+  }
+  return text
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, "")
+    .trim();
+}
+
+/**
+ * 快速检查单份对话日志是否包含至少 1 条有效用户输入且不是整理任务自身。
+ * 供门卫脚本在零模型消耗下判断是否需要启动整理会话。
+ */
+export function inspectTranscriptHasWork(transcriptPath) {
+  if (!fs.existsSync(transcriptPath)) {
+    return { isSelfJob: false, hasUserTurn: false };
+  }
+
+  let content = "";
+  try {
+    content = fs.readFileSync(transcriptPath, "utf8");
+  } catch {
+    return { isSelfJob: false, hasUserTurn: false };
+  }
+
+  let hasUserTurn = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      continue;
+    }
+
+    let item;
+    try {
+      item = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+
+    if (String(item.type || "") !== "USER_INPUT") {
+      continue;
+    }
+
+    const userText = cleanUserInput(item.content);
+    if (userText.includes(CONSOLIDATION_MARKER)) {
+      return { isSelfJob: true, hasUserTurn: false };
+    }
+    if (userText) {
+      hasUserTurn = true;
+    }
+  }
+
+  return { isSelfJob: false, hasUserTurn };
+}
+
+/**
+ * 扫描 ~/.gemini/memories/pending/ 中真正达到整理条件的会话候选列表。
+ * 顺手清理已删除或无新增变化的过期排队文件；按最后活跃时间从早到晚排序。
+ */
+export function scanEligiblePendingSessions(memoryRoot, options = {}) {
+  const pendingDir = path.join(memoryRoot, "pending");
+  if (!fs.existsSync(pendingDir)) {
+    return [];
+  }
+
+  const idleMinutes = options.idleMinutes === undefined ? 15 : Number(options.idleMinutes);
+  const force = Boolean(options.force);
+  const excludeConvId = String(options.excludeConversationId || "").trim();
+
+  const state = loadMemoryState(memoryRoot);
+  const processedMap = state.processed || {};
+  const nowSec = Date.now() / 1000;
+  const idleSeconds = Math.max(0, idleMinutes) * 60;
+
+  const candidates = [];
+  const names = fs.readdirSync(pendingDir).sort();
+  for (const name of names) {
+    if (!name.endsWith(".json")) {
+      continue;
+    }
+
+    const pendingFile = path.join(pendingDir, name);
+    let meta;
+    try {
+      meta = JSON.parse(fs.readFileSync(pendingFile, "utf8"));
+    } catch {
+      continue;
+    }
+
+    const convId = String(meta.conversationId || "").trim();
+    const transcriptPath = String(meta.transcriptPath || "").trim();
+    const updatedAt = Number(meta.updatedAt || 0);
+
+    if (!convId || !transcriptPath) {
+      continue;
+    }
+    if (excludeConvId && convId === excludeConvId) {
+      continue;
+    }
+    if (hasIgnoredPathSegment(transcriptPath)) {
+      continue;
+    }
+    if (!force && nowSec - updatedAt < idleSeconds) {
+      continue;
+    }
+
+    if (!fs.existsSync(transcriptPath)) {
+      try {
+        fs.unlinkSync(pendingFile);
+      } catch {
+        // 忽略清理异常
+      }
+      continue;
+    }
+
+    const stat = fs.statSync(transcriptPath);
+    const prev = processedMap[convId];
+    if (prev) {
+      const prevSize = Number(prev.transcriptSize ?? -1);
+      const prevMtimeMs = Number(prev.transcriptMtimeMs ?? -1);
+      if (stat.size === prevSize && Math.abs(stat.mtimeMs - prevMtimeMs) < 1) {
+        try {
+          fs.unlinkSync(pendingFile);
+        } catch {
+          // 忽略清理异常
+        }
+        continue;
+      }
+    }
+
+    candidates.push({ updatedAt, pendingFile, meta, transcriptPath, stat });
+  }
+
+  candidates.sort((a, b) => a.updatedAt - b.updatedAt);
+  return candidates;
+}
+

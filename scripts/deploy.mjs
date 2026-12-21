@@ -153,6 +153,21 @@ function runSelfTest(installedPluginDir) {
       throw new Error("Stop 钩子未返回 allow");
     }
 
+    const gatePath = path.join(installedPluginDir, "scripts", "consolidation_gate.mjs");
+    // 门卫有任务路径测试（--dry-run，不启动真实对话）
+    const gateOpenRes = spawnSync(
+      process.execPath,
+      [gatePath, "--force", "--dry-run"],
+      { cwd: installedPluginDir, env, encoding: "utf8" }
+    );
+    if (gateOpenRes.status !== 0) {
+      throw new Error(`gate 放行自检失败: ${gateOpenRes.stderr || gateOpenRes.stdout}`);
+    }
+    const gateOpenJson = JSON.parse(gateOpenRes.stdout);
+    if (gateOpenJson.action !== "launch" || gateOpenJson.eligibleCount !== 1) {
+      throw new Error(`gate 放行返回异常: ${gateOpenRes.stdout}`);
+    }
+
     const helperPath = path.join(installedPluginDir, "scripts", "memory_helper.mjs");
     const prepRes = spawnSync(process.execPath, [helperPath, "prepare", "--force"], {
       cwd: installedPluginDir,
@@ -182,6 +197,20 @@ function runSelfTest(installedPluginDir) {
     });
     if (compRes.status !== 0) {
       throw new Error(`complete 自检失败: ${compRes.stderr || compRes.stdout}`);
+    }
+
+    // 门卫无任务拦截测试：队列清空后应直接跳过，不启动会话
+    const gateSkipRes = spawnSync(
+      process.execPath,
+      [gatePath, "--force", "--dry-run"],
+      { cwd: installedPluginDir, env, encoding: "utf8" }
+    );
+    if (gateSkipRes.status !== 0) {
+      throw new Error(`gate 跳过自检失败: ${gateSkipRes.stderr || gateSkipRes.stdout}`);
+    }
+    const gateSkipJson = JSON.parse(gateSkipRes.stdout);
+    if (gateSkipJson.action !== "skip" || gateSkipJson.eligibleCount !== 0) {
+      throw new Error(`gate 跳过返回异常: ${gateSkipRes.stdout}`);
     }
     return { passed: true };
   } finally {

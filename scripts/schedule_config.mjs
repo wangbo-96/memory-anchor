@@ -461,10 +461,13 @@ export function parseCurrentSchedule(configDir, memoryRoot) {
     cronExpr = tzMatch[2].trim();
   }
 
-  // 解析 reuseConversation、model、idleMinutes 与 maxSessions
+  // 解析 reuseConversation、model、idleMinutes 与 maxSessions（同时兼容门卫脚本 args 与旧版 prompt）
   const reuseConversation = args.includes("--reuse-conversation");
   let model = "";
-  for (let i = 0; i < args.length; i += 1) {
+  let idleMinutes = DEFAULT_IDLE_MINUTES;
+  let maxSessions = DEFAULT_MAX_SESSIONS;
+
+  for (let i = 1; i < args.length; i += 1) {
     if (args[i] === "--") {
       break;
     }
@@ -472,14 +475,34 @@ export function parseCurrentSchedule(configDir, memoryRoot) {
       model = args[i].slice("--model=".length).trim();
     } else if (args[i] === "--model" && args[i + 1] && args[i + 1] !== "--") {
       model = args[i + 1].trim();
+      i += 1;
+    } else if (args[i] === "--idle-minutes" && args[i + 1] !== undefined) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed)) {
+        idleMinutes = parsed;
+      }
+      i += 1;
+    } else if (args[i] === "--max-sessions" && args[i + 1] !== undefined) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed)) {
+        maxSessions = parsed;
+      }
+      i += 1;
     }
   }
 
-  const promptText = args.length > 0 ? args[args.length - 1] : "";
-  const idleMatch = promptText.match(/--idle-minutes\s+(\d+)/);
-  const maxMatch = promptText.match(/--max-sessions\s+(\d+)/);
-  const idleMinutes = idleMatch ? Number(idleMatch[1]) : DEFAULT_IDLE_MINUTES;
-  const maxSessions = maxMatch ? Number(maxMatch[1]) : DEFAULT_MAX_SESSIONS;
+  // 兼容旧版直接内联提示词的 sidecar.json
+  const lastArg = args.length > 0 ? args[args.length - 1] : "";
+  if (lastArg.includes("[MEMORY_CONSOLIDATION_JOB]")) {
+    const idleMatch = lastArg.match(/--idle-minutes\s+(\d+)/);
+    const maxMatch = lastArg.match(/--max-sessions\s+(\d+)/);
+    if (idleMatch) {
+      idleMinutes = Number(idleMatch[1]);
+    }
+    if (maxMatch) {
+      maxSessions = Number(maxMatch[1]);
+    }
+  }
 
   // 若辅助 UI 元数据与当前 sidecar.json 的排期一致，直接还原精确频率选择
   const fields = cronExpr.split(/\s+/);
@@ -591,10 +614,9 @@ export function writeAutomationConfig(
   const sidecarPath = getConsolidatorSidecarPath(configDir);
   const strategy = normalizeStrategyOptions(strategyRaw);
 
+  const gateScript = path.join(installedPluginDir, "scripts", "consolidation_gate.mjs");
   const helperScript = path.join(installedPluginDir, "scripts", "memory_helper.mjs");
   const skillFile = path.join(installedPluginDir, "skills", "memory-consolidation", "SKILL.md");
-  const globalMemoryFile = path.join(memoryRoot, "MEMORY.md");
-  const summaryFile = path.join(memoryRoot, "memory_summary.md");
 
   const helperArg = helperScript.includes(" ") ? `"${helperScript}"` : helperScript;
   const cronExpr = scheduleInfo.cronExpr;
@@ -603,25 +625,22 @@ export function writeAutomationConfig(
       ? cronExpr
       : `CRON_TZ=${timeZone} ${cronExpr}`;
 
-  const promptText =
-    `[MEMORY_CONSOLIDATION_JOB] 请阅读技能文件 ${skillFile}，` +
-    `严格按照其中的两步整理流程（Phase 1 单会话脱敏提取 + Phase 2 跨会话合并去重并刷新摘要）整理待处理会话。` +
-    `步骤：1）先执行命令 node ${helperArg} prepare --idle-minutes ${strategy.idleMinutes} --max-sessions ${strategy.maxSessions}；` +
-    `2）如果输出 status 为 noop 或 locked，直接汇报状态并结束；` +
-    `3）如果 status 为 ready，按手册逐个完成脱敏提取、更新 ${globalMemoryFile}、相关项目记忆文件及 ${summaryFile}；` +
-    `4）最后务必执行 node ${helperArg} complete --all-staged 标记完成并释放锁（若中途失败无法继续则执行 release-lock）。`;
-
-  // 严格遵守 Antigravity schedule sidecar 位置参数规范：
-  // [<cron>, (--reuse-conversation), agentapi, new-conversation, (--model=<m>), --, <prompt>]
-  const args = [scheduleString];
+  // 通过零消耗门卫脚本先本地检测是否有待整理会话：没有直接退出，有才调用 agentapi 启动整理
+  const args = [
+    scheduleString,
+    "node",
+    gateScript,
+    "--idle-minutes",
+    String(strategy.idleMinutes),
+    "--max-sessions",
+    String(strategy.maxSessions),
+  ];
+  if (strategy.model) {
+    args.push("--model", strategy.model);
+  }
   if (strategy.reuseConversation) {
     args.push("--reuse-conversation");
   }
-  args.push("agentapi", "new-conversation");
-  if (strategy.model) {
-    args.push(`--model=${strategy.model}`);
-  }
-  args.push("--", promptText);
 
   const modelDesc = strategy.model ? `模型 ${strategy.model}` : "默认模型（flash）";
   const sidecarConfig = {
@@ -629,7 +648,7 @@ export function writeAutomationConfig(
     args,
     restart_policy: "always",
     display_name: "长期记忆自动整理（Memory Anchor）",
-    description: `仿 Codex 长期记忆整理：按 ${timeZone} 时区执行，${scheduleInfo.summaryLabel}，${modelDesc}，整理闲置超过 ${strategy.idleMinutes} 分钟的会话（单批上限 ${strategy.maxSessions} 场）；可在 Memory Anchor 侧边栏设置页随时修改。`,
+    description: `仿 Codex 长期记忆整理：按 ${timeZone} 时区执行，${scheduleInfo.summaryLabel}，${modelDesc}；先本地零消耗检测待整理会话，仅在存在闲置满 ${strategy.idleMinutes} 分钟的新会话时才启动整理（单批上限 ${strategy.maxSessions} 场）。`,
     agent_permissions: {
       access_grants: [
         `command(node ${helperArg})`,
