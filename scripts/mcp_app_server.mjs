@@ -21,6 +21,9 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
+  GLOBAL_MEMORY_BUDGET_CHARS,
+  GLOBAL_SUMMARY_BUDGET_CHARS,
+  PROJECT_MEMORY_BUDGET_CHARS,
   ensureMemoryVaultInitialized,
   getMemoryRoot,
   hasIgnoredPathSegment,
@@ -999,12 +1002,61 @@ function memoryFileKeyExists(memoryRoot, key) {
   }
 }
 
+/**
+ * 判断某份单场原始提炼笔记是否可查阅（单文件仍存在，或已被按月装订进 archive-YYYY-MM.md）。
+ */
+function rawMemoryEntryExists(rawFileSet, rawFileName) {
+  const name = String(rawFileName || "").trim();
+  if (!name) {
+    return false;
+  }
+  if (rawFileSet.has(name)) {
+    return true;
+  }
+  const monthMatch = name.match(/^(\d{4}-\d{2})-\d{2}_.+\.md$/i);
+  if (monthMatch) {
+    return rawFileSet.has(`archive-${monthMatch[1]}.md`);
+  }
+  return false;
+}
+
+/**
+ * 从月度合订本 archive-YYYY-MM.md 中按原单文件名提取对应归档小节。
+ */
+function extractArchivedRawSection(archiveText, originalFileName) {
+  const lines = String(archiveText || "").split(/\r?\n/);
+  const targetHeading = `## 归档条目：${originalFileName}`;
+  let startIdx = -1;
+  let endIdx = lines.length;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (startIdx === -1) {
+      if (trimmed === targetHeading) {
+        startIdx = i + 1;
+      }
+    } else if (trimmed.startsWith("## 归档条目：")) {
+      endIdx = i;
+      while (endIdx > startIdx && (!lines[endIdx - 1].trim() || lines[endIdx - 1].trim() === "---")) {
+        endIdx -= 1;
+      }
+      break;
+    }
+  }
+
+  if (startIdx === -1) {
+    return "";
+  }
+  return lines.slice(startIdx, endIdx).join("\n").trim();
+}
+
 function buildConsolidationHistory(memoryRoot) {
   ensureMemoryVaultInitialized(memoryRoot);
 
   const historyPath = path.join(memoryRoot, "history.jsonl");
   const rawDir = path.join(memoryRoot, "raw_memories");
   const rawFiles = listFilesByExt(rawDir, ".md");
+  const rawFileSet = new Set(rawFiles);
 
   const batches = [];
   const recordedKeys = new Set();
@@ -1044,14 +1096,17 @@ function buildConsolidationHistory(memoryRoot) {
               key: String(key),
               exists: memoryFileKeyExists(memoryRoot, key),
             })),
-            sessions: sessions.map((s) => ({
-              conversationId: String(s.conversationId || ""),
-              projectSlug: String(s.projectSlug || ""),
-              workspacePath: String(s.workspacePath || ""),
-              rawMemoryFile: String(s.rawMemoryFile || ""),
-              rawExists: Boolean(s.rawMemoryFile && rawFiles.includes(String(s.rawMemoryFile))),
-              extracted: Boolean(s.extracted || s.rawMemoryFile),
-            })),
+            sessions: sessions.map((s) => {
+              const rawName = String(s.rawMemoryFile || "");
+              return {
+                conversationId: String(s.conversationId || ""),
+                projectSlug: String(s.projectSlug || ""),
+                workspacePath: String(s.workspacePath || ""),
+                rawMemoryFile: rawName,
+                rawExists: rawMemoryEntryExists(rawFileSet, rawName),
+                extracted: Boolean(s.extracted || rawName),
+              };
+            }),
           });
         } catch {
           // 跳过格式损坏的单行
@@ -1079,9 +1134,10 @@ function buildConsolidationHistory(memoryRoot) {
           continue;
         }
         const shortId = convId.slice(0, 8).toLowerCase();
+        const recordedRaw = meta.rawMemoryFile ? String(meta.rawMemoryFile) : "";
         const matchedRaw =
-          (meta.rawMemoryFile && rawFiles.includes(meta.rawMemoryFile) ? meta.rawMemoryFile : "") ||
-          rawFiles.find((name) => name.toLowerCase().includes(shortId)) ||
+          (recordedRaw && rawMemoryEntryExists(rawFileSet, recordedRaw) ? recordedRaw : "") ||
+          rawFiles.find((name) => !name.startsWith("archive-") && name.toLowerCase().includes(shortId)) ||
           "";
 
         legacySessions.push({
@@ -1174,14 +1230,27 @@ function buildFileMeta(memoryRoot, key, label, kind) {
     ? path.join(memoryRoot, "projects", key.slice("projects/".length))
     : path.join(memoryRoot, key);
 
+  const budgetChars =
+    kind === "summary"
+      ? GLOBAL_SUMMARY_BUDGET_CHARS
+      : kind === "global"
+        ? GLOBAL_MEMORY_BUDGET_CHARS
+        : PROJECT_MEMORY_BUDGET_CHARS;
+
   let size = 0;
+  let charCount = 0;
   let updatedAt = "";
   if (fs.existsSync(fullPath)) {
     const stat = fs.statSync(fullPath);
     size = stat.size;
     updatedAt = stat.mtime.toISOString();
+    try {
+      charCount = fs.readFileSync(fullPath, "utf8").trim().length;
+    } catch {
+      charCount = 0;
+    }
   }
-  return { key, label, kind, size, updatedAt };
+  return { key, label, kind, size, charCount, budgetChars, updatedAt };
 }
 
 async function buildOverviewPayload() {
@@ -1204,10 +1273,11 @@ async function buildOverviewPayload() {
 
   const pendingFiles = listFilesByExt(path.join(memoryRoot, "pending"), ".json");
   const projectFileNames = listFilesByExt(path.join(memoryRoot, "projects"), ".md");
-  const rawFiles = listFilesByExt(path.join(memoryRoot, "raw_memories"), ".md");
+  const allRawFiles = listFilesByExt(path.join(memoryRoot, "raw_memories"), ".md");
+  const rawArchiveCount = allRawFiles.filter((name) => name.startsWith("archive-")).length;
 
   const files = [
-    buildFileMeta(memoryRoot, "memory_summary.md", "启动精简摘要（memory_summary.md）", "summary"),
+    buildFileMeta(memoryRoot, "memory_summary.md", "全局精简摘要（memory_summary.md）", "summary"),
     buildFileMeta(memoryRoot, "MEMORY.md", "全局长期记忆（MEMORY.md）", "global"),
   ];
   for (const name of projectFileNames) {
@@ -1229,7 +1299,8 @@ async function buildOverviewPayload() {
       pendingCount: pendingFiles.length,
       processedCount: Object.keys(state.processed || {}).length,
       projectMemoryCount: projectFileNames.length,
-      rawMemoryCount: rawFiles.length,
+      rawMemoryCount: allRawFiles.length - rawArchiveCount,
+      rawArchiveCount,
       lastConsolidatedAt: state.lastConsolidatedAt || "",
       locked: fs.existsSync(path.join(memoryRoot, ".consolidate.lock")),
     },
@@ -1384,18 +1455,43 @@ function handleGetRawMemory(data) {
   const memoryRoot = getMemoryRoot();
   ensureMemoryVaultInitialized(memoryRoot);
   const resolved = resolveRawMemoryPath(memoryRoot, data.file);
-  if (!fs.existsSync(resolved.filePath)) {
-    throw new Error("未找到对应的原始提炼笔记文件");
+
+  if (fs.existsSync(resolved.filePath)) {
+    const content = fs.readFileSync(resolved.filePath, "utf8");
+    const stat = fs.statSync(resolved.filePath);
+    return {
+      ok: true,
+      file: resolved.file,
+      archived: false,
+      content,
+      charCount: content.length,
+      updatedAt: stat.mtime.toISOString(),
+    };
   }
-  const content = fs.readFileSync(resolved.filePath, "utf8");
-  const stat = fs.statSync(resolved.filePath);
-  return {
-    ok: true,
-    file: resolved.file,
-    content,
-    charCount: content.length,
-    updatedAt: stat.mtime.toISOString(),
-  };
+
+  // 若单文件已被按月装订归档，自动从 archive-YYYY-MM.md 中定位并截取该场会话的原始条目
+  const monthMatch = resolved.file.match(/^(\d{4}-\d{2})-\d{2}_.+\.md$/i);
+  if (monthMatch) {
+    const archiveName = `archive-${monthMatch[1]}.md`;
+    const archiveResolved = resolveRawMemoryPath(memoryRoot, archiveName);
+    if (fs.existsSync(archiveResolved.filePath)) {
+      const archiveText = fs.readFileSync(archiveResolved.filePath, "utf8");
+      const stat = fs.statSync(archiveResolved.filePath);
+      const sectionText = extractArchivedRawSection(archiveText, resolved.file);
+      const body = sectionText || archiveText;
+      return {
+        ok: true,
+        file: resolved.file,
+        archived: true,
+        archiveFile: archiveName,
+        content: body,
+        charCount: body.length,
+        updatedAt: stat.mtime.toISOString(),
+      };
+    }
+  }
+
+  throw new Error("未找到对应的原始提炼笔记文件");
 }
 
 /* ========================= MCP 工具与资源声明 ========================= */

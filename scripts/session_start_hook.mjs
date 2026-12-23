@@ -1,41 +1,103 @@
 /**
  * Antigravity SessionStart 钩子脚本（memory-anchor）。
  *
- * 在每次新对话启动时运行：
+ * 在每次新对话启动时运行（按工作区精准投喂，防止项目增多撑爆上下文）：
  * 1. 如本机首次使用，自动初始化 ~/.gemini/memories/ 目录结构。
- * 2. 读取精简记忆摘要（memory_summary.md），按行边界限长防撑爆上下文。
- * 3. 若当前工作区存在对应项目笔记（projects/<slug>.md），附上按需读取路径指针。
- * 4. 输出符合 SessionStart 协议的 injectSteps JSON；任何异常均 fail-open 不阻塞启动。
+ * 2. 读取跨项目全局精简摘要（memory_summary.md），按行边界限长防膨胀。
+ * 3. 若当前工作区存在对应项目笔记（projects/<slug>.md），自动提取顶部“项目速览”直接注入，并附上完整文件路径指针。
+ * 4. 轻量扫描其他项目笔记的文件名与简短标题，生成一行紧凑索引供跨项目按需查阅。
+ * 5. 输出符合 SessionStart 协议的 injectSteps JSON；任何异常均 fail-open 不阻塞启动。
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import {
+  LEGACY_INJECTED_SUMMARY_CHARS,
+  MAX_INJECTED_GLOBAL_SUMMARY_CHARS,
+  MAX_INJECTED_PROJECT_BRIEF_CHARS,
+  MAX_OTHER_PROJECTS_INDEX,
   ensureMemoryVaultInitialized,
   getMemoryRoot,
   makeProjectSlug,
+  parseProjectMemoryBrief,
   readStdinJson,
+  truncateOnLineBoundary,
   writeJsonAtomic,
   writeStdoutJson,
 } from "./memory_core.mjs";
 
-// 注入摘要的最大字符数上限，保证启动上下文长期轻量化
-const MAX_SUMMARY_CHARS = 4000;
+/**
+ * 读取文件开头一小段文本，用于毫秒级提取其他项目笔记的标题，避免一次性全量读取大文件。
+ */
+function readFileHeadText(filePath, maxBytes = 1024) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buffer = Buffer.alloc(maxBytes);
+    const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead).toString("utf8");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略关闭异常
+      }
+    }
+  }
+}
 
 /**
- * 按行边界安全截断超长文本，避免把标题或代码块从中间截断。
+ * 扫描 projects/ 目录下除当前工作区之外的其他项目笔记，按最近更新时间排序生成紧凑单行索引。
  */
-function truncateOnLineBoundary(text, maxChars) {
-  if (text.length <= maxChars) {
-    return text;
+function buildOtherProjectsIndex(projectsDir, currentFileName) {
+  if (!fs.existsSync(projectsDir)) {
+    return { totalOtherCount: 0, indexLine: "" };
   }
 
-  let clipped = text.slice(0, maxChars);
-  const lastNewline = clipped.lastIndexOf("\n");
-  if (lastNewline > Math.floor(maxChars / 2)) {
-    clipped = clipped.slice(0, lastNewline);
+  const entries = [];
+  for (const name of fs.readdirSync(projectsDir)) {
+    if (!name.endsWith(".md") || name === currentFileName) {
+      continue;
+    }
+
+    const fullPath = path.join(projectsDir, name);
+    let mtimeMs = 0;
+    try {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile()) {
+        continue;
+      }
+      mtimeMs = stat.mtimeMs;
+    } catch {
+      continue;
+    }
+
+    const headText = readFileHeadText(fullPath, 1024);
+    const parsed = parseProjectMemoryBrief(headText, name);
+    entries.push({
+      fileName: name,
+      title: parsed.title,
+      mtimeMs,
+    });
   }
-  return `${clipped.trimEnd()}\n\n...(摘要已按长度上限截断，完整内容请按需读取 MEMORY.md)`;
+
+  if (entries.length === 0) {
+    return { totalOtherCount: 0, indexLine: "" };
+  }
+
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const shown = entries.slice(0, MAX_OTHER_PROJECTS_INDEX);
+  const itemsText = shown.map((item) => `${item.title} (${item.fileName})`).join("、");
+  const omittedCount = entries.length - shown.length;
+  const tailText = omittedCount > 0 ? ` 等共 ${entries.length} 个项目` : "";
+
+  return {
+    totalOtherCount: entries.length,
+    indexLine: `其他项目记忆索引（跨项目参考时按需读取 projects/ 下对应文件）：${itemsText}${tailText}`,
+  };
 }
 
 function main() {
@@ -47,6 +109,7 @@ function main() {
 
   const summaryPath = path.join(memoryRoot, "memory_summary.md");
   const globalMemoryPath = path.join(memoryRoot, "MEMORY.md");
+  const projectsDir = path.join(memoryRoot, "projects");
 
   let summaryText = "";
   if (fs.existsSync(summaryPath)) {
@@ -79,16 +142,38 @@ function main() {
     }
   }
 
+  let currentProjectFileName = "";
   let projectNotePath = "";
+  let projectTitle = "";
+  let projectBriefText = "";
+
   if (primaryWorkspace) {
     const slug = makeProjectSlug(primaryWorkspace);
-    const candidate = path.join(memoryRoot, "projects", `${slug}.md`);
-    if (fs.existsSync(candidate)) {
-      projectNotePath = candidate;
+    if (slug) {
+      const fileName = `${slug}.md`;
+      const candidate = path.join(projectsDir, fileName);
+      if (fs.existsSync(candidate)) {
+        currentProjectFileName = fileName;
+        projectNotePath = candidate;
+        try {
+          const projectMarkdown = fs.readFileSync(candidate, "utf8");
+          const parsedProject = parseProjectMemoryBrief(projectMarkdown, fileName);
+          projectTitle = parsedProject.title;
+          projectBriefText = parsedProject.brief;
+        } catch {
+          projectTitle = "";
+          projectBriefText = "";
+        }
+      }
     }
   }
 
-  if (!summaryText && !projectNotePath) {
+  const hasLegacyProjectCatalog = /^##\s+项目记忆目录/mu.test(summaryText);
+  const otherProjects = hasLegacyProjectCatalog
+    ? { totalOtherCount: 0, indexLine: "" }
+    : buildOtherProjectsIndex(projectsDir, currentProjectFileName);
+
+  if (!summaryText && !projectNotePath && otherProjects.totalOtherCount === 0) {
     writeStdoutJson({});
     return;
   }
@@ -99,12 +184,35 @@ function main() {
   ];
 
   if (summaryText) {
-    sections.push(truncateOnLineBoundary(summaryText, MAX_SUMMARY_CHARS));
+    // 兼容尚未迁移的旧版摘要（含项目目录时沿用 4000 上限），新版纯全局摘要按 2400 上限守护
+    const summaryCap = hasLegacyProjectCatalog
+      ? LEGACY_INJECTED_SUMMARY_CHARS
+      : MAX_INJECTED_GLOBAL_SUMMARY_CHARS;
+    sections.push(
+      truncateOnLineBoundary(
+        summaryText,
+        summaryCap,
+        "...(全局摘要已按长度上限截断，完整内容请按需读取 MEMORY.md)"
+      )
+    );
+  }
+
+  if (projectNotePath && projectBriefText) {
+    const clippedBrief = truncateOnLineBoundary(
+      projectBriefText,
+      MAX_INJECTED_PROJECT_BRIEF_CHARS,
+      `...(当前项目速览已按上限截断，完整内容请按需读取 ${projectNotePath})`
+    );
+    const headingSuffix = projectTitle ? `（${projectTitle}）` : "";
+    sections.push(`## 当前工作区记忆速览${headingSuffix}\n\n${clippedBrief}`);
   }
 
   const pointerLines = ["---", `全局详细记忆文件（按需查阅）：${globalMemoryPath}`];
   if (projectNotePath) {
     pointerLines.push(`当前工作区专属记忆文件（按需查阅）：${projectNotePath}`);
+  }
+  if (otherProjects.indexLine) {
+    pointerLines.push(otherProjects.indexLine);
   }
   sections.push(pointerLines.join("\n"));
 

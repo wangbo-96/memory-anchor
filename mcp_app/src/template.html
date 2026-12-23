@@ -344,7 +344,25 @@
             <span id="file-path-label" class="muted mono"></span>
             <span id="file-chars-label" class="muted"></span>
           </div>
-          <textarea id="memory-editor" class="editor" spellcheck="false" placeholder="正在读取记忆内容..."></textarea>
+          <div class="editor-mode-bar">
+            <div class="view-mode-group" role="tablist" aria-label="记忆文件查看模式">
+              <button type="button" role="tab" class="mode-tab active" data-view-mode="preview" aria-selected="true">渲染预览</button>
+              <button type="button" role="tab" class="mode-tab" data-view-mode="edit" aria-selected="false">源码编辑</button>
+              <button type="button" role="tab" class="mode-tab" data-view-mode="split" aria-selected="false">分栏对照</button>
+            </div>
+            <div class="editor-mode-status">
+              <span id="dirty-badge" class="dirty-badge hidden">有未保存修改</span>
+              <span id="view-mode-hint" class="muted">当前为 Markdown 渲染视图</span>
+            </div>
+          </div>
+          <div id="memory-workspace" class="memory-workspace mode-preview">
+            <div class="workspace-pane workspace-editor-pane">
+              <textarea id="memory-editor" class="editor" spellcheck="false" placeholder="正在读取记忆内容..."></textarea>
+            </div>
+            <div class="workspace-pane workspace-preview-pane">
+              <div id="memory-preview" class="md-preview md-body" aria-label="Markdown 渲染预览"></div>
+            </div>
+          </div>
           <div class="editor-footer">
             <span id="editor-msg" class="inline-msg"></span>
             <span class="muted">支持 Ctrl+S 快捷保存 · 切勿写入密码或 API Key</span>

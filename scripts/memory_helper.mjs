@@ -1,26 +1,36 @@
 /**
  * Antigravity 长期记忆整理辅助命令行工具（memory-anchor）。
  *
- * 提供四个子命令，供后台定时整理任务和手动整理流程调用：
- * 1. status       ：查看记忆库现状与待整理队列数量。
- * 2. prepare      ：加锁、筛选闲置新会话、清洗脱敏导出到 staging/，并记录整理前记忆文件快照。
- * 3. complete     ：更新已整理进度、自动检测本批改动了哪些记忆文件、追加写入 history.jsonl（保留最近 100 批）并释放锁。
- * 4. release-lock ：异常中断时手动释放整理锁。
+ * 提供五个子命令，供后台整理任务、手动整理流程与日常维护调用：
+ * 1. status       ：查看记忆库现状、各文件字数预算健康度与待整理队列数量。
+ * 2. prepare      ：加锁、筛选闲置新会话、清洗脱敏导出到 staging/，检测目标记忆文件是否超预算并记录快照。
+ * 3. complete     ：更新已整理进度、对比本批改动的记忆文件、写入 history.jsonl（保留最近 100 批）、
+ *                   自动按月装订过期 raw_memories、滚动修剪 state.json 并释放锁。
+ * 4. maintain     ：零模型消耗执行一次旧 raw_memories 按月装订与 state.json 滚动修剪。
+ * 5. release-lock ：异常中断时手动释放整理锁。
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import {
   CONSOLIDATION_MARKER,
+  GLOBAL_MEMORY_BUDGET_CHARS,
+  GLOBAL_SUMMARY_BUDGET_CHARS,
   LOCK_STALE_MS,
+  MAX_PROCESSED_STATE_ENTRIES,
   MAX_SESSION_CHARS,
   MAX_TURN_CHARS,
+  PROJECT_BRIEF_BUDGET_CHARS,
+  PROJECT_MEMORY_BUDGET_CHARS,
+  RAW_MEMORY_ACTIVE_DAYS,
+  RAW_MEMORY_MIN_KEEP_FILES,
   cleanUserInput,
   ensureMemoryVaultInitialized,
   getMemoryRoot,
   loadMemoryState,
   makeProjectSlug,
   makeSafeFilename,
+  parseProjectMemoryBrief,
   redactSecrets,
   scanEligiblePendingSessions,
   writeJsonAtomic,
@@ -29,6 +39,9 @@ import {
 
 // 整理批次历史日志最多保留最近 100 批，防止文件无限膨胀
 const MAX_HISTORY_ENTRIES = 100;
+
+// 单会话原始提炼笔记文件名格式：YYYY-MM-DD_<shortId>.md（排除 archive-YYYY-MM.md 月度合订本）
+const SINGLE_RAW_FILE_PATTERN = /^(\d{4}-\d{2}-\d{2})_.+\.md$/i;
 
 /**
  * 尝试获取整理锁；若已有活跃锁返回 false，若锁文件超时残留则自动清理后重新加锁。
@@ -130,7 +143,7 @@ function captureMemoryFilesSnapshot(memoryRoot) {
   const rawDir = path.join(memoryRoot, "raw_memories");
   if (fs.existsSync(rawDir)) {
     for (const name of fs.readdirSync(rawDir).sort()) {
-      if (name.endsWith(".md")) {
+      if (name.endsWith(".md") && !name.startsWith("archive-")) {
         recordFile(`raw_memories/${name}`, path.join(rawDir, name));
       }
     }
@@ -172,6 +185,126 @@ function diffSnapshots(beforeSnap, afterSnap) {
 }
 
 /**
+ * 检测全局记忆与相关项目记忆文件的当前字数预算状态，供 prepare 亮黄牌触发瘦身。
+ * 当 projectSlugs 为 null 时检查全部项目笔记（用于 status 概览）；传入数组时仅检查本批涉及的项目。
+ */
+function inspectMemoryBudgets(memoryRoot, projectSlugs = null) {
+  const files = [];
+  const overBudgetFiles = [];
+  let hasLegacyProjectCatalog = false;
+
+  const summaryPath = path.join(memoryRoot, "memory_summary.md");
+  if (fs.existsSync(summaryPath)) {
+    try {
+      const text = fs.readFileSync(summaryPath, "utf8").trim();
+      const currentChars = text.length;
+      hasLegacyProjectCatalog = /^##\s+项目记忆目录/mu.test(text);
+      const overBudget = currentChars > GLOBAL_SUMMARY_BUDGET_CHARS;
+      files.push({
+        file: "memory_summary.md",
+        currentChars,
+        budgetChars: GLOBAL_SUMMARY_BUDGET_CHARS,
+        overBudget,
+        hasLegacyProjectCatalog,
+      });
+      if (overBudget) {
+        overBudgetFiles.push("memory_summary.md");
+      }
+    } catch {
+      // 忽略单文件读取失败
+    }
+  }
+
+  const globalPath = path.join(memoryRoot, "MEMORY.md");
+  if (fs.existsSync(globalPath)) {
+    try {
+      const text = fs.readFileSync(globalPath, "utf8").trim();
+      const currentChars = text.length;
+      const overBudget = currentChars > GLOBAL_MEMORY_BUDGET_CHARS;
+      files.push({
+        file: "MEMORY.md",
+        currentChars,
+        budgetChars: GLOBAL_MEMORY_BUDGET_CHARS,
+        overBudget,
+      });
+      if (overBudget) {
+        overBudgetFiles.push("MEMORY.md");
+      }
+    } catch {
+      // 忽略单文件读取失败
+    }
+  }
+
+  const projectsDir = path.join(memoryRoot, "projects");
+  if (fs.existsSync(projectsDir)) {
+    let targetFileNames = [];
+    if (Array.isArray(projectSlugs)) {
+      const uniqueSlugs = Array.from(new Set(projectSlugs.filter(Boolean))).sort();
+      targetFileNames = uniqueSlugs.map((slug) => `${slug}.md`);
+    } else {
+      targetFileNames = fs
+        .readdirSync(projectsDir)
+        .filter((name) => name.endsWith(".md"))
+        .sort();
+    }
+
+    for (const fileName of targetFileNames) {
+      const fullPath = path.join(projectsDir, fileName);
+      if (!fs.existsSync(fullPath)) {
+        continue;
+      }
+      try {
+        const text = fs.readFileSync(fullPath, "utf8").trim();
+        const currentChars = text.length;
+        const parsed = parseProjectMemoryBrief(text, fileName);
+        const briefChars = parsed.brief.length;
+        const overBudget =
+          currentChars > PROJECT_MEMORY_BUDGET_CHARS || briefChars > PROJECT_BRIEF_BUDGET_CHARS;
+        const relKey = `projects/${fileName}`;
+
+        files.push({
+          file: relKey,
+          currentChars,
+          budgetChars: PROJECT_MEMORY_BUDGET_CHARS,
+          briefChars,
+          briefBudgetChars: PROJECT_BRIEF_BUDGET_CHARS,
+          hasExplicitBrief: parsed.hasExplicitBrief,
+          overBudget,
+        });
+        if (overBudget) {
+          overBudgetFiles.push(relKey);
+        }
+      } catch {
+        // 忽略单文件读取失败
+      }
+    }
+  }
+
+  const warnings = [];
+  if (hasLegacyProjectCatalog) {
+    warnings.push(
+      "memory_summary.md 中仍包含旧版“## 项目记忆目录”小节，请在本次 Phase 2 中移除该小节（各项目速览与索引已由启动钩子自动按工作区加载）。"
+    );
+  }
+  if (overBudgetFiles.length > 0) {
+    warnings.push(
+      `以下记忆文件已超过字数预算：${overBudgetFiles.join(", ")}。请在本次 Phase 2 中执行强制瘦身（擦除当前状态黑板中的过时进展、删除代码与 Git 日志中可直接看到的目录/提交复读、合并同类项），压缩回对应预算字数以内。`
+    );
+  }
+
+  return {
+    summaryMaxChars: GLOBAL_SUMMARY_BUDGET_CHARS,
+    projectBriefMaxChars: PROJECT_BRIEF_BUDGET_CHARS,
+    globalMemoryMaxChars: GLOBAL_MEMORY_BUDGET_CHARS,
+    projectMemoryMaxChars: PROJECT_MEMORY_BUDGET_CHARS,
+    hasLegacyProjectCatalog,
+    files,
+    overBudgetFiles,
+    budgetWarning: warnings.join(" "),
+  };
+}
+
+/**
  * 为某场会话匹配其对应的 raw_memories 文件名（优先匹配本批刚写入的，再回退到目录已有匹配）。
  */
 function findRawMemoryForConversation(memoryRoot, conversationId, touchedRawFiles) {
@@ -192,9 +325,223 @@ function findRawMemoryForConversation(memoryRoot, conversationId, touchedRawFile
   }
   const matches = fs
     .readdirSync(rawDir)
-    .filter((name) => name.endsWith(".md") && name.toLowerCase().includes(shortId))
+    .filter(
+      (name) =>
+        name.endsWith(".md") &&
+        !name.startsWith("archive-") &&
+        name.toLowerCase().includes(shortId)
+    )
     .sort();
   return matches.length > 0 ? matches[matches.length - 1] : "";
+}
+
+/**
+ * 将超过保留期且排在最少保留份数之外的单会话 raw_memories 按月装订进 archive-YYYY-MM.md，
+ * 避免 raw_memories 目录单文件无限累积，同时完整保留历史溯源底稿。
+ */
+function archiveOldRawMemories(memoryRoot, state, options = {}) {
+  const rawDir = path.join(memoryRoot, "raw_memories");
+  if (!fs.existsSync(rawDir)) {
+    return { archivedCount: 0, archiveFiles: [] };
+  }
+
+  const activeDays =
+    options.activeDays !== undefined ? Math.max(0, Number(options.activeDays)) : RAW_MEMORY_ACTIVE_DAYS;
+  const minKeepFiles =
+    options.minKeepFiles !== undefined
+      ? Math.max(0, Number(options.minKeepFiles))
+      : RAW_MEMORY_MIN_KEEP_FILES;
+
+  const singleFiles = [];
+  for (const name of fs.readdirSync(rawDir).sort()) {
+    const match = name.match(SINGLE_RAW_FILE_PATTERN);
+    if (!match) {
+      continue;
+    }
+    const fullPath = path.join(rawDir, name);
+    try {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile()) {
+        continue;
+      }
+      const dateStr = match[1];
+      const parsedDateMs = Date.parse(`${dateStr}T23:59:59Z`) || 0;
+      const effectiveMs = Math.max(parsedDateMs, stat.mtimeMs);
+      singleFiles.push({
+        name,
+        monthKey: dateStr.slice(0, 7),
+        fullPath,
+        effectiveMs,
+      });
+    } catch {
+      // 忽略单文件状态异常
+    }
+  }
+
+  if (singleFiles.length <= minKeepFiles) {
+    return { archivedCount: 0, archiveFiles: [] };
+  }
+
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - activeDays * 24 * 60 * 60 * 1000;
+  const eligibleSlice = singleFiles.slice(0, singleFiles.length - minKeepFiles);
+  const byMonth = new Map();
+
+  for (const item of eligibleSlice) {
+    if (item.effectiveMs > cutoffMs) {
+      continue;
+    }
+    if (!byMonth.has(item.monthKey)) {
+      byMonth.set(item.monthKey, []);
+    }
+    byMonth.get(item.monthKey).push(item);
+  }
+
+  if (byMonth.size === 0) {
+    return { archivedCount: 0, archiveFiles: [] };
+  }
+
+  const processedMap = state && typeof state.processed === "object" ? state.processed : null;
+  const archivedMap = new Map();
+  const touchedArchives = [];
+
+  for (const [monthKey, items] of byMonth.entries()) {
+    const archiveName = `archive-${monthKey}.md`;
+    const archivePath = path.join(rawDir, archiveName);
+
+    let archiveContent = "";
+    if (fs.existsSync(archivePath)) {
+      try {
+        archiveContent = fs.readFileSync(archivePath, "utf8").trimEnd();
+      } catch {
+        archiveContent = "";
+      }
+    }
+    if (!archiveContent) {
+      archiveContent = [
+        `# 原始提炼记忆月度归档（${monthKey}）`,
+        "",
+        "> 本文件由 `memory-anchor` 自动将超过保留期的单场原始提炼笔记按月合并装订而成。",
+      ].join("\n");
+    }
+
+    const appendedNames = [];
+    const blocks = [archiveContent];
+
+    for (const item of items) {
+      let itemBody = "";
+      try {
+        itemBody = fs.readFileSync(item.fullPath, "utf8").trim();
+      } catch {
+        continue;
+      }
+
+      const markerHeading = `## 归档条目：${item.name}`;
+      if (!archiveContent.includes(markerHeading)) {
+        blocks.push(`\n---\n\n${markerHeading}\n\n${itemBody}`);
+      }
+      appendedNames.push(item);
+    }
+
+    if (appendedNames.length === 0) {
+      continue;
+    }
+
+    const tempArchivePath = `${archivePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tempArchivePath, `${blocks.join("\n").trimEnd()}\n`, "utf8");
+    fs.renameSync(tempArchivePath, archivePath);
+    touchedArchives.push(archiveName);
+
+    for (const item of appendedNames) {
+      try {
+        fs.unlinkSync(item.fullPath);
+        archivedMap.set(item.name, archiveName);
+      } catch {
+        // 忽略单个文件删除失败
+      }
+    }
+  }
+
+  if (processedMap && archivedMap.size > 0) {
+    for (const meta of Object.values(processedMap)) {
+      if (meta && typeof meta === "object" && meta.rawMemoryFile) {
+        const replacement = archivedMap.get(String(meta.rawMemoryFile));
+        if (replacement) {
+          // 保留原单文件名以便按条目精准检索，同时记录所在月度合订本文件名
+          meta.rawArchiveFile = replacement;
+        }
+      }
+    }
+  }
+
+  return {
+    archivedCount: archivedMap.size,
+    archiveFiles: touchedArchives.sort(),
+  };
+}
+
+/**
+ * 滚动修剪 state.json 中的 processed 字典，保留仍在排队的会话与最近 maxEntries 条记录。
+ * 由于待整理队列由 Stop 钩子按事件投递，裁剪几百场之前的老指纹不会引发历史对话被重复扫描。
+ */
+function pruneProcessedState(memoryRoot, state, maxEntries = MAX_PROCESSED_STATE_ENTRIES) {
+  if (!state || typeof state.processed !== "object" || !state.processed) {
+    return 0;
+  }
+
+  const limit = Math.max(10, Number(maxEntries) || MAX_PROCESSED_STATE_ENTRIES);
+  const allEntries = Object.entries(state.processed);
+  if (allEntries.length <= limit) {
+    return 0;
+  }
+
+  const activePendingIds = new Set();
+  const pendingDir = path.join(memoryRoot, "pending");
+  if (fs.existsSync(pendingDir)) {
+    for (const name of fs.readdirSync(pendingDir)) {
+      if (!name.endsWith(".json")) {
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(pendingDir, name), "utf8"));
+        if (parsed && parsed.conversationId) {
+          activePendingIds.add(String(parsed.conversationId).trim());
+        }
+      } catch {
+        // 忽略损坏的排队文件
+      }
+    }
+  }
+
+  const pinnedEntries = [];
+  const normalEntries = [];
+  for (const [convId, meta] of allEntries) {
+    if (activePendingIds.has(convId)) {
+      pinnedEntries.push([convId, meta]);
+    } else {
+      const processedMs =
+        meta && typeof meta === "object" && meta.processedAt
+          ? Date.parse(String(meta.processedAt)) || 0
+          : 0;
+      normalEntries.push({ convId, meta, processedMs });
+    }
+  }
+
+  normalEntries.sort((a, b) => b.processedMs - a.processedMs);
+  const keepQuota = Math.max(0, limit - pinnedEntries.length);
+  const keptNormal = normalEntries.slice(0, keepQuota);
+
+  const nextProcessed = {};
+  for (const [convId, meta] of pinnedEntries) {
+    nextProcessed[convId] = meta;
+  }
+  for (const item of keptNormal) {
+    nextProcessed[item.convId] = item.meta;
+  }
+
+  const prunedCount = allEntries.length - Object.keys(nextProcessed).length;
+  state.processed = nextProcessed;
+  return prunedCount;
 }
 
 /**
@@ -348,8 +695,12 @@ function handleStatus(memoryRoot) {
   const state = loadMemoryState(memoryRoot);
   const pendingFiles = listFilesByExt(path.join(memoryRoot, "pending"), ".json");
   const projectFiles = listFilesByExt(path.join(memoryRoot, "projects"), ".md");
-  const rawFiles = listFilesByExt(path.join(memoryRoot, "raw_memories"), ".md");
+  const allRawFiles = listFilesByExt(path.join(memoryRoot, "raw_memories"), ".md");
+  const rawArchiveCount = allRawFiles.filter((filePath) =>
+    path.basename(filePath).startsWith("archive-")
+  ).length;
   const lockPath = path.join(memoryRoot, ".consolidate.lock");
+  const budgets = inspectMemoryBudgets(memoryRoot, null);
 
   writeStdoutJson(
     {
@@ -359,9 +710,11 @@ function handleStatus(memoryRoot) {
       pendingCount: pendingFiles.length,
       processedCount: Object.keys(state.processed || {}).length,
       projectMemoryCount: projectFiles.length,
-      rawMemoryCount: rawFiles.length,
+      rawMemoryCount: allRawFiles.length - rawArchiveCount,
+      rawArchiveCount,
       lastConsolidatedAt: state.lastConsolidatedAt || "",
       locked: fs.existsSync(lockPath),
+      budgets,
     },
     true
   );
@@ -479,6 +832,10 @@ function handlePrepare(memoryRoot, options) {
     return;
   }
 
+  // 检测全局记忆与本批涉及项目的字数预算，若超标则在输出中显式亮黄牌提醒本轮瘦身
+  const involvedSlugs = stagedItems.map((item) => item.projectSlug).filter(Boolean);
+  const budgets = inspectMemoryBudgets(memoryRoot, involvedSlugs);
+
   // 记录本批整理前的文件快照，供 complete 阶段精确计算本批更新了哪些记忆文件
   const trigger = options.trigger || (options.force ? "manual" : "scheduled");
   const beforeSnapshot = captureMemoryFilesSnapshot(memoryRoot);
@@ -487,10 +844,20 @@ function handlePrepare(memoryRoot, options) {
     startedAtIso: new Date().toISOString(),
     trigger,
     beforeSnapshot,
+    budgets,
     staged: stagedItems,
   });
 
-  writeStdoutJson({ status: "ready", count: stagedItems.length, staged: stagedItems }, true);
+  const payload = {
+    status: "ready",
+    count: stagedItems.length,
+    budgets,
+    staged: stagedItems,
+  };
+  if (budgets.budgetWarning) {
+    payload.budgetActionRequired = budgets.budgetWarning;
+  }
+  writeStdoutJson(payload, true);
 }
 
 function handleComplete(memoryRoot, options) {
@@ -605,6 +972,14 @@ function handleComplete(memoryRoot, options) {
       sessions: sessionRecords,
     });
   }
+
+  // 收尾时顺手按月装订超期 raw_memories 单文件，并滚动修剪 state.json 老旧指纹（零模型消耗）
+  const archiveResult = archiveOldRawMemories(memoryRoot, state, {
+    activeDays: options.activeDays,
+    minKeepFiles: options.minKeepFiles,
+  });
+  const prunedStateCount = pruneProcessedState(memoryRoot, state, options.maxStateEntries);
+
   writeJsonAtomic(path.join(memoryRoot, "state.json"), state);
 
   if (fs.existsSync(stagingDir)) {
@@ -627,7 +1002,36 @@ function handleComplete(memoryRoot, options) {
       completedIds,
       keptPendingIds,
       updatedFiles: updatedMemoryFiles,
+      archivedRawCount: archiveResult.archivedCount,
+      archiveFiles: archiveResult.archiveFiles,
+      prunedStateCount,
       lastConsolidatedAt: state.lastConsolidatedAt || "",
+    },
+    true
+  );
+}
+
+function handleMaintain(memoryRoot, options) {
+  ensureMemoryVaultInitialized(memoryRoot);
+  const state = loadMemoryState(memoryRoot);
+
+  const archiveResult = archiveOldRawMemories(memoryRoot, state, {
+    activeDays: options.activeDays,
+    minKeepFiles: options.minKeepFiles,
+  });
+  const prunedStateCount = pruneProcessedState(memoryRoot, state, options.maxStateEntries);
+
+  if (archiveResult.archivedCount > 0 || prunedStateCount > 0) {
+    writeJsonAtomic(path.join(memoryRoot, "state.json"), state);
+  }
+
+  writeStdoutJson(
+    {
+      status: "ok",
+      archivedRawCount: archiveResult.archivedCount,
+      archiveFiles: archiveResult.archiveFiles,
+      prunedStateCount,
+      remainingProcessedCount: Object.keys(state.processed || {}).length,
     },
     true
   );
@@ -643,6 +1047,9 @@ function parseCliArgs(argv) {
     force: false,
     allStaged: false,
     conversationIds: "",
+    activeDays: undefined,
+    minKeepFiles: undefined,
+    maxStateEntries: undefined,
   };
 
   for (let i = 1; i < argv.length; i += 1) {
@@ -669,6 +1076,15 @@ function parseCliArgs(argv) {
     ) {
       options.conversationIds = String(argv[i + 1]);
       i += 1;
+    } else if (arg === "--active-days" && argv[i + 1] !== undefined) {
+      options.activeDays = Number(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--min-keep" && argv[i + 1] !== undefined) {
+      options.minKeepFiles = Number(argv[i + 1]);
+      i += 1;
+    } else if (arg === "--max-state" && argv[i + 1] !== undefined) {
+      options.maxStateEntries = Number(argv[i + 1]);
+      i += 1;
     }
   }
 
@@ -691,6 +1107,10 @@ function main() {
     handleComplete(memoryRoot, options);
     return;
   }
+  if (command === "maintain") {
+    handleMaintain(memoryRoot, options);
+    return;
+  }
   if (command === "release-lock") {
     releaseLock(memoryRoot);
     writeStdoutJson({ status: "unlocked" }, true);
@@ -698,7 +1118,7 @@ function main() {
   }
 
   process.stderr.write(
-    "用法: node memory_helper.mjs <status|prepare|complete|release-lock> [选项]\n"
+    "用法: node memory_helper.mjs <status|prepare|complete|maintain|release-lock> [选项]\n"
   );
   process.exit(1);
 }

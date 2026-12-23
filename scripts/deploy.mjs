@@ -50,6 +50,7 @@ import {
 import {
   ensureMemoryVaultInitialized,
   getMemoryRoot,
+  makeProjectSlug,
   writeStdoutJson,
 } from "./memory_core.mjs";
 import {
@@ -514,7 +515,119 @@ function runSelfTest(installedPluginDir) {
       throw new Error("extractConversationIdFromOutput 纯文本回退未正确跳过被排除的目标对话 ID");
     }
 
-    // 额外校验 MCP App 服务端能正常完成初始化握手、暴露左侧 global 入口并读取打包后的 HTML
+    // 校验防膨胀能力 1：按工作区精准注入项目速览 + 其他项目单行轻量索引（不混入长字典与其他项目正文）
+    const currentSlug = makeProjectSlug(installedPluginDir);
+    const currentProjPath = path.join(tempRoot, "projects", `${currentSlug}.md`);
+    fs.writeFileSync(
+      currentProjPath,
+      [
+        `# 项目记忆：当前自检项目（${currentSlug}）`,
+        "",
+        "## 项目速览（启动自动注入）",
+        "- 核心红线：SELFTEST_CURRENT_BRIEF_TOKEN",
+        "",
+        "## 当前状态黑板",
+        "- 当前版本：v2.2.0",
+        "",
+        "## 长期避坑字典",
+        "- 深层细节：SELFTEST_DEEP_DICT_TOKEN",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    const otherProjPath = path.join(tempRoot, "projects", "other-proj-12345678.md");
+    fs.writeFileSync(
+      otherProjPath,
+      [
+        "# 项目记忆：兄弟测试项目（other-proj-12345678）",
+        "",
+        "## 项目速览（启动自动注入）",
+        "- 其他项目正文：SELFTEST_OTHER_BODY_TOKEN",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const scopedStartRes = spawnSync(
+      process.execPath,
+      [path.join(installedPluginDir, "scripts", "session_start_hook.mjs")],
+      { cwd: installedPluginDir, env, input: startInput, encoding: "utf8" }
+    );
+    if (scopedStartRes.status !== 0) {
+      throw new Error(`按工作区注入自检失败: ${scopedStartRes.stderr || scopedStartRes.stdout}`);
+    }
+    const scopedInjected =
+      JSON.parse(scopedStartRes.stdout).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+    if (
+      !scopedInjected.includes("SELFTEST_CURRENT_BRIEF_TOKEN") ||
+      scopedInjected.includes("SELFTEST_DEEP_DICT_TOKEN") ||
+      !scopedInjected.includes("兄弟测试项目 (other-proj-12345678.md)") ||
+      scopedInjected.includes("SELFTEST_OTHER_BODY_TOKEN")
+    ) {
+      throw new Error(`按工作区精准注入内容不符合预期: ${scopedInjected}`);
+    }
+
+    // 校验防膨胀能力 2：记忆文件超字数预算时自动亮黄牌告警
+    fs.writeFileSync(path.join(tempRoot, "MEMORY.md"), `# 超长测试\n\n${"甲".repeat(3800)}\n`, "utf8");
+    const budgetStatusRes = spawnSync(process.execPath, [helperPath, "status"], {
+      cwd: installedPluginDir,
+      env,
+      encoding: "utf8",
+    });
+    if (budgetStatusRes.status !== 0) {
+      throw new Error(`字数预算 status 自检失败: ${budgetStatusRes.stderr || budgetStatusRes.stdout}`);
+    }
+    const budgetStatusJson = JSON.parse(budgetStatusRes.stdout);
+    if (
+      !budgetStatusJson.budgets ||
+      !Array.isArray(budgetStatusJson.budgets.overBudgetFiles) ||
+      !budgetStatusJson.budgets.overBudgetFiles.includes("MEMORY.md") ||
+      !budgetStatusJson.budgets.budgetWarning
+    ) {
+      throw new Error(`字数超预算未正确触发告警: ${budgetStatusRes.stdout}`);
+    }
+
+    // 校验防膨胀能力 3：过期 raw_memories 自动按月装订 + state.json 滚动修剪
+    const rawDir = path.join(tempRoot, "raw_memories");
+    const oldRawPath = path.join(rawDir, "2025-05-10_deadbeef.md");
+    const recentRawPath = path.join(rawDir, "2026-12-23_cafebabe.md");
+    fs.writeFileSync(oldRawPath, "归档提炼校验：ARCHIVED_RAW_ENTRY_TOKEN\n", "utf8");
+    const oldDate = new Date("2025-05-10T12:00:00Z");
+    fs.utimesSync(oldRawPath, oldDate, oldDate);
+    fs.writeFileSync(recentRawPath, "近期提炼校验：RECENT_RAW_ENTRY_TOKEN\n", "utf8");
+
+    const statePath = path.join(tempRoot, "state.json");
+    const stateObj = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    for (let i = 0; i < 15; i += 1) {
+      const fakeDate = new Date(Date.UTC(2025, 0, i + 1)).toISOString();
+      stateObj.processed[`old-conv-${i}`] = {
+        processedAt: fakeDate,
+        transcriptSize: 100,
+        transcriptMtimeMs: 1000,
+        rawMemoryFile: i === 0 ? "2025-05-10_deadbeef.md" : "",
+      };
+    }
+    fs.writeFileSync(statePath, `${JSON.stringify(stateObj, null, 2)}\n`, "utf8");
+
+    const maintainRes = spawnSync(
+      process.execPath,
+      [helperPath, "maintain", "--active-days", "30", "--min-keep", "1", "--max-state", "10"],
+      { cwd: installedPluginDir, env, encoding: "utf8" }
+    );
+    if (maintainRes.status !== 0) {
+      throw new Error(`maintain 自检失败: ${maintainRes.stderr || maintainRes.stdout}`);
+    }
+    const maintainJson = JSON.parse(maintainRes.stdout);
+    if (
+      maintainJson.archivedRawCount !== 1 ||
+      fs.existsSync(oldRawPath) ||
+      !fs.existsSync(path.join(rawDir, "archive-2025-05.md")) ||
+      maintainJson.remainingProcessedCount !== 10
+    ) {
+      throw new Error(`maintain 装订或状态修剪结果异常: ${maintainRes.stdout}`);
+    }
+
+    // 额外校验 MCP App 服务端能正常完成初始化握手、暴露左侧 global 入口、读取打包 HTML 并从月度归档精准读回单场笔记
     const mcpServerPath = path.join(installedPluginDir, "scripts", "mcp_app_server.mjs");
     const mcpLines = [
       JSON.stringify({
@@ -526,6 +639,12 @@ function runSelfTest(installedPluginDir) {
       JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
       JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
       JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "ui://memory-anchor/app.html" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "get_raw_memory", arguments: { file: "2025-05-10_deadbeef.md" } },
+      }),
     ].join("\n") + "\n";
 
     const mcpRes = spawnSync(process.execPath, [mcpServerPath], {
@@ -564,6 +683,16 @@ function runSelfTest(installedPluginDir) {
       resReadResp.result.contents[0];
     if (!htmlItem || htmlItem.mimeType !== "text/html;profile=mcp-app" || !htmlItem.text) {
       throw new Error("MCP App HTML 资源读取异常");
+    }
+    const archivedReadResp = mcpResponses.find((r) => r.id === 4);
+    const archivedPayload = archivedReadResp?.result?.structuredContent;
+    if (
+      !archivedPayload ||
+      !archivedPayload.archived ||
+      archivedPayload.archiveFile !== "archive-2025-05.md" ||
+      !String(archivedPayload.content || "").includes("ARCHIVED_RAW_ENTRY_TOKEN")
+    ) {
+      throw new Error("MCP App 未能从月度合订本精准提取单场原始提炼笔记");
     }
 
     return { passed: true };

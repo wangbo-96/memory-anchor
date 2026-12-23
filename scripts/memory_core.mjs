@@ -20,11 +20,26 @@ export const LOCK_STALE_MS = 30 * 60 * 1000;
 export const MAX_TURN_CHARS = 2000;
 export const MAX_SESSION_CHARS = 18000;
 
+// 记忆文件防膨胀字数预算与启动注入截断上限
+export const GLOBAL_SUMMARY_BUDGET_CHARS = 1800;
+export const MAX_INJECTED_GLOBAL_SUMMARY_CHARS = 2400;
+export const LEGACY_INJECTED_SUMMARY_CHARS = 4000;
+export const PROJECT_BRIEF_BUDGET_CHARS = 600;
+export const MAX_INJECTED_PROJECT_BRIEF_CHARS = 800;
+export const GLOBAL_MEMORY_BUDGET_CHARS = 3500;
+export const PROJECT_MEMORY_BUDGET_CHARS = 3500;
+export const MAX_OTHER_PROJECTS_INDEX = 30;
+
+// 原始提炼草稿与状态文件滚动维护阈值
+export const RAW_MEMORY_ACTIVE_DAYS = 30;
+export const RAW_MEMORY_MIN_KEEP_FILES = 20;
+export const MAX_PROCESSED_STATE_ENTRIES = 500;
+
 // 默认初始化的记忆文件内容模板（仅在文件不存在时创建，绝不覆盖用户已有记忆）
 const INITIAL_SUMMARY_TEMPLATE = `# 全局长期记忆摘要（自动维护）
 
 > 本文件由 \`memory-anchor\` 长期记忆系统自动更新，并在每次新对话开始时自动注入。
-> 为避免占用过多上下文，请保持内容精简（建议不超过 2500 字），详细内容请按需查阅 \`MEMORY.md\` 或 \`projects/\` 下的项目笔记。
+> 此处仅保留跨项目通用的个人偏好与环境经验（建议不超过 ${GLOBAL_SUMMARY_BUDGET_CHARS} 字）；各项目专属速览与索引由启动钩子按工作区自动加载，无需在此维护项目目录。
 
 ## 用户稳定偏好与协作习惯
 
@@ -33,16 +48,12 @@ const INITIAL_SUMMARY_TEMPLATE = `# 全局长期记忆摘要（自动维护）
 ## 跨项目通用经验与避坑
 
 - 暂无记录。
-
-## 项目记忆目录
-
-- 暂无项目笔记（产生项目级记忆后会在此列出对应文件）。
 `;
 
 const INITIAL_GLOBAL_MEMORY_TEMPLATE = `# 全局长期记忆（MEMORY.md）
 
-> 本文件保存经过去重、合并与脱敏的跨项目长期经验，你可以随时手动编辑或删除不需要的条目。
-> 与 \`AGENTS.md\` 的分工：\`AGENTS.md\` 存放人工定义的硬性规范；本文件存放从历史对话中自动沉淀的软经验、偏好与避坑记录。
+> 本文件保存经过去重、合并与脱敏的跨项目长期经验（建议控制在 ${GLOBAL_MEMORY_BUDGET_CHARS} 字以内），你可以随时手动编辑或删除不需要的条目。
+> 与 \`AGENTS.md\` 的分工：\`AGENTS.md\` 存放人工定义的硬性规范；本文件存放从历史对话中自动沉淀的软经验、偏好与避坑记录（不复读代码或一次性流水账）。
 
 ## 1. 用户偏好与习惯
 
@@ -181,6 +192,129 @@ export function makeProjectSlug(workspacePath) {
     .slice(0, 8);
 
   return `${safeName.slice(0, 40)}-${pathHash}`;
+}
+
+/**
+ * 按行边界安全截断超长文本，避免把标题或代码块从中间截断。
+ */
+export function truncateOnLineBoundary(text, maxChars, noticeText = "") {
+  const cleaned = String(text || "").trim();
+  if (cleaned.length <= maxChars) {
+    return cleaned;
+  }
+
+  let clipped = cleaned.slice(0, maxChars);
+  const lastNewline = clipped.lastIndexOf("\n");
+  if (lastNewline > Math.floor(maxChars / 2)) {
+    clipped = clipped.slice(0, lastNewline);
+  }
+
+  const suffix =
+    noticeText || "...(内容已按长度上限截断，完整细节请按需读取对应记忆文件)";
+  return `${clipped.trimEnd()}\n\n${suffix}`;
+}
+
+/**
+ * 清理项目标题中的常见前缀与末尾 slug 括号，提取简短可读的项目显示名。
+ */
+function cleanProjectDisplayTitle(rawHeading, fallbackSlug = "") {
+  let title = String(rawHeading || "")
+    .replace(/^#+\s*/, "")
+    .trim();
+
+  title = title
+    .replace(/^(?:项目长期记忆|项目记忆|长期记忆更新)\s*[：:]\s*/u, "")
+    .trim();
+
+  // 去掉标题末尾形如 （memory-anchor-2e8867c6） 或 (34ddc863) 的标识后缀
+  title = title
+    .replace(/\s*[（(][A-Za-z0-9_\-\u4e00-\u9fff]*[0-9a-f]{8}[)）]\s*$/iu, "")
+    .trim();
+
+  if (title) {
+    return title;
+  }
+
+  const fallback = String(fallbackSlug || "")
+    .replace(/\.md$/i, "")
+    .replace(/-[0-9a-f]{8}$/i, "")
+    .trim();
+  return fallback || "未命名项目";
+}
+
+/**
+ * 从项目记忆 Markdown 中提取简短项目名与“项目速览”小抄。
+ * 同时兼容新版（带“## 项目速览”小节）与旧版（无独立速览小节）项目记忆文件。
+ */
+export function parseProjectMemoryBrief(markdownText, fallbackSlug = "") {
+  const lines = String(markdownText || "").split(/\r?\n/);
+
+  let rawHeading = "";
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("# ")) {
+      rawHeading = trimmed;
+      break;
+    }
+    if (!rawHeading && trimmed.startsWith("## ") && !trimmed.startsWith("## 项目速览")) {
+      rawHeading = trimmed;
+    }
+  }
+  const title = cleanProjectDisplayTitle(rawHeading, fallbackSlug);
+
+  // 优先查找新版标准结构中的 "## 项目速览" 小节
+  let briefStartIndex = -1;
+  let briefEndIndex = lines.length;
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (briefStartIndex === -1) {
+      if (/^##\s+项目速览/u.test(trimmed)) {
+        briefStartIndex = i + 1;
+      }
+    } else if (/^##\s+/u.test(trimmed)) {
+      briefEndIndex = i;
+      break;
+    }
+  }
+
+  if (briefStartIndex !== -1) {
+    const briefBody = lines.slice(briefStartIndex, briefEndIndex).join("\n").trim();
+    return {
+      title,
+      brief: briefBody,
+      hasExplicitBrief: true,
+    };
+  }
+
+  // 兼容旧版格式：提取首个二级标题之前的引言要点；若开头无引言则取前 10 行非标题正文
+  const fallbackLines = [];
+  let hitSubHeading = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("# ")) {
+      continue;
+    }
+    if (trimmed.startsWith("## ")) {
+      hitSubHeading = true;
+      if (fallbackLines.length > 0) {
+        break;
+      }
+      continue;
+    }
+    if (!trimmed && fallbackLines.length === 0) {
+      continue;
+    }
+    fallbackLines.push(line);
+    if (hitSubHeading && fallbackLines.length >= 10) {
+      break;
+    }
+  }
+
+  return {
+    title,
+    brief: fallbackLines.join("\n").trim(),
+    hasExplicitBrief: false,
+  };
 }
 
 /**

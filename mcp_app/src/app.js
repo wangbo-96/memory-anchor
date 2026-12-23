@@ -10,18 +10,20 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import { renderMarkdown } from "./markdown.js";
 
 const $ = (id) => document.getElementById(id);
 const DEFAULT_TIER_VALUES = new Set(["", "flash_lite", "flash", "pro"]);
 const PRESET_DEBOUNCE_VALUES = new Set(["30", "60", "120", "300", "600"]);
 const DEFAULT_AFTER_CHAT_MODEL = "flash_lite";
 
-const mcpApp = new App({ name: "Memory Anchor", version: "2.1.0" }, {});
+const mcpApp = new App({ name: "Memory Anchor", version: "2.2.0" }, {});
 
 const state = {
   triggerMode: "scheduled",
   cadence: "hourly",
   currentFileKey: "memory_summary.md",
+  memoryViewMode: "preview",
   dirty: false,
   reloadTimer: null,
   autoSaveTimer: null,
@@ -917,6 +919,78 @@ async function saveSchedule() {
   }
 }
 
+function updateDirtyUi() {
+  const badge = $("dirty-badge");
+  if (badge) {
+    badge.classList.toggle("hidden", !state.dirty);
+  }
+}
+
+function syncMemoryPreview() {
+  const preview = $("memory-preview");
+  if (!preview) {
+    return;
+  }
+  preview.innerHTML = renderMarkdown($("memory-editor").value);
+}
+
+function setMemoryViewMode(nextMode, options = {}) {
+  const normalized =
+    nextMode === "edit" || nextMode === "split" ? nextMode : "preview";
+  state.memoryViewMode = normalized;
+
+  for (const btn of document.querySelectorAll(".mode-tab")) {
+    const active = btn.dataset.viewMode === normalized;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+
+  const workspace = $("memory-workspace");
+  workspace.classList.remove("mode-preview", "mode-edit", "mode-split");
+  workspace.classList.add(`mode-${normalized}`);
+
+  const hint = $("view-mode-hint");
+  if (normalized === "preview") {
+    hint.textContent = "当前为 Markdown 渲染视图";
+    syncMemoryPreview();
+  } else if (normalized === "split") {
+    hint.textContent = "左侧编辑源码，右侧实时渲染预览";
+    syncMemoryPreview();
+  } else {
+    hint.textContent = "当前为纯文本源码编辑模式";
+  }
+
+  if (options.focusEditor && normalized !== "preview") {
+    $("memory-editor").focus();
+  }
+}
+
+async function openExternalLink(url) {
+  if (!url) {
+    return;
+  }
+  try {
+    await mcpApp.openLink({ url });
+    return;
+  } catch {
+    // 宿主不支持 openLink 时退回到浏览器默认打开行为
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+function handleMarkdownLinkClick(ev) {
+  const anchor = ev.target && ev.target.closest ? ev.target.closest('a[data-md-link="1"]') : null;
+  if (!anchor) {
+    return;
+  }
+  const href = anchor.getAttribute("href");
+  if (!href || !/^https?:\/\//i.test(href)) {
+    return;
+  }
+  ev.preventDefault();
+  openExternalLink(href);
+}
+
 async function loadMemoryFile(key) {
   const msg = $("editor-msg");
   showMsg(msg, "读取中...", "");
@@ -927,6 +1001,10 @@ async function loadMemoryFile(key) {
     $("memory-editor").value = data.content;
     $("file-path-label").textContent = data.path;
     updateCharCount();
+    updateDirtyUi();
+    if (state.memoryViewMode !== "edit") {
+      syncMemoryPreview();
+    }
     showMsg(msg, "", "");
   } catch (error) {
     showMsg(msg, `读取失败：${error.message}`, "err");
@@ -934,13 +1012,19 @@ async function loadMemoryFile(key) {
 }
 
 function updateCharCount() {
-  const length = $("memory-editor").value.length;
+  const length = $("memory-editor").value.trim().length;
   const label = $("file-chars-label");
-  if (state.currentFileKey === "memory_summary.md" && length > 2500) {
-    label.textContent = `${length} 字（建议摘要保持在 2500 字以内）`;
+  const isSummary = state.currentFileKey === "memory_summary.md";
+  const budget = isSummary ? 1800 : 3500;
+
+  if (length > budget) {
+    const tip = isSummary
+      ? "建议全局摘要保持在 1800 字以内，无需写入项目目录"
+      : "已超建议预算，下次后台整理时将自动去重瘦身";
+    label.textContent = `${length} / ${budget} 字（${tip}）`;
     label.style.color = "var(--ma-warn)";
   } else {
-    label.textContent = `${length} 字`;
+    label.textContent = `${length} / ${budget} 字`;
     label.style.color = "";
   }
 }
@@ -956,6 +1040,7 @@ async function saveMemoryFile() {
       content: $("memory-editor").value,
     });
     state.dirty = false;
+    updateDirtyUi();
     showMsg(msg, `已保存（${data.charCount} 字）`, "ok");
   } catch (error) {
     showMsg(msg, `保存失败：${error.message}`, "err");
@@ -1078,7 +1163,7 @@ async function toggleRawPreview(fileName, btn, previewEl) {
   }
 
   if (state.rawCache.has(fileName)) {
-    previewEl.textContent = state.rawCache.get(fileName);
+    previewEl.innerHTML = renderMarkdown(state.rawCache.get(fileName));
     previewEl.classList.remove("hidden");
     btn.textContent = "收起笔记";
     return;
@@ -1089,7 +1174,7 @@ async function toggleRawPreview(fileName, btn, previewEl) {
   try {
     const data = await callTool("get_raw_memory", { file: fileName });
     state.rawCache.set(fileName, data.content);
-    previewEl.textContent = data.content;
+    previewEl.innerHTML = renderMarkdown(data.content);
     previewEl.classList.remove("hidden");
     btn.textContent = "收起笔记";
   } catch (error) {
@@ -1237,8 +1322,8 @@ function renderHistory(data) {
 
       const right = document.createElement("div");
       right.className = "batch-badges";
-      const previewPre = document.createElement("pre");
-      previewPre.className = "raw-preview hidden";
+      const previewBox = document.createElement("div");
+      previewBox.className = "raw-preview md-body hidden";
 
       if (s.conversationId) {
         const copyBtn = document.createElement("button");
@@ -1255,7 +1340,7 @@ function renderHistory(data) {
         rawBtn.type = "button";
         rawBtn.className = "ghost-btn sm";
         rawBtn.textContent = "查看提炼笔记";
-        rawBtn.addEventListener("click", () => toggleRawPreview(s.rawMemoryFile, rawBtn, previewPre));
+        rawBtn.addEventListener("click", () => toggleRawPreview(s.rawMemoryFile, rawBtn, previewBox));
         right.appendChild(rawBtn);
       } else {
         const skipBadge = document.createElement("span");
@@ -1266,7 +1351,7 @@ function renderHistory(data) {
 
       row.appendChild(right);
       card.appendChild(row);
-      card.appendChild(previewPre);
+      card.appendChild(previewBox);
       sessionList.appendChild(card);
     }
 
@@ -1537,12 +1622,42 @@ function bindDomEvents() {
   $("btn-reload-file").addEventListener("click", () => loadMemoryFile(state.currentFileKey));
   $("btn-save-file").addEventListener("click", saveMemoryFile);
 
+  for (const modeBtn of document.querySelectorAll(".mode-tab")) {
+    modeBtn.addEventListener("click", () =>
+      setMemoryViewMode(modeBtn.dataset.viewMode, { focusEditor: true })
+    );
+  }
+  setMemoryViewMode(state.memoryViewMode);
+
+  $("memory-preview").addEventListener("click", handleMarkdownLinkClick);
+  $("history-list").addEventListener("click", handleMarkdownLinkClick);
+
   $("memory-editor").addEventListener("input", () => {
     state.dirty = true;
     updateCharCount();
+    updateDirtyUi();
+    if (state.memoryViewMode === "split") {
+      syncMemoryPreview();
+    }
   });
-  $("memory-editor").addEventListener("keydown", (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+  $("memory-editor").addEventListener("scroll", () => {
+    if (state.memoryViewMode !== "split") {
+      return;
+    }
+    const editor = $("memory-editor");
+    const preview = $("memory-preview");
+    const maxEditorScroll = editor.scrollHeight - editor.clientHeight;
+    const maxPreviewScroll = preview.scrollHeight - preview.clientHeight;
+    if (maxEditorScroll > 0 && maxPreviewScroll > 0) {
+      preview.scrollTop = (editor.scrollTop / maxEditorScroll) * maxPreviewScroll;
+    }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (
+      $("panel-memories").classList.contains("active") &&
+      (ev.ctrlKey || ev.metaKey) &&
+      ev.key.toLowerCase() === "s"
+    ) {
       ev.preventDefault();
       saveMemoryFile();
     }

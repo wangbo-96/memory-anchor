@@ -45,11 +45,11 @@ export function buildConsolidationPrompt(pluginRoot, memoryRoot, options = {}) {
 
   return (
     `[MEMORY_CONSOLIDATION_JOB] 请阅读技能文件 ${skillFile}，` +
-    `严格按照其中的两步整理流程（Phase 1 单会话脱敏提取 + Phase 2 跨会话合并去重并刷新摘要）整理待处理会话。` +
+    `严格按照其中的两步整理与防膨胀流程（Phase 1 单会话脱敏提取 + Phase 2 分层合并、擦黑板防膨胀与摘要刷新）整理待处理会话。` +
     `步骤：1）先执行命令 ${prepareCmd}；` +
     `2）如果输出 status 为 noop 或 locked，直接汇报状态并结束；` +
-    `3）如果 status 为 ready，按手册逐个完成脱敏提取、更新 ${globalMemoryFile}、相关项目记忆文件及 ${summaryFile}；` +
-    `4）最后务必执行 node ${helperArg} complete --all-staged 标记完成并释放锁（若中途失败无法继续则执行 release-lock）。`
+    `3）如果 status 为 ready，按手册完成脱敏提取，遵循字数预算上限（memory_summary.md ≤ 1800 字且不写项目目录，MEMORY.md 与 projects/<slug>.md ≤ 3500 字，项目速览 ≤ 600 字；若返回 budgetActionRequired 须同步执行瘦身）按需更新 ${globalMemoryFile}、相关项目三段式笔记及 ${summaryFile}；` +
+    `4）最后务必执行 node ${helperArg} complete --all-staged 标记完成、自动归档过期草稿并释放锁（若中途失败无法继续则执行 release-lock）。`
   );
 }
 
